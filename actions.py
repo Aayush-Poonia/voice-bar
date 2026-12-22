@@ -80,12 +80,47 @@ def execute(action):
         page = _get_page()
         page.goto(_youtube_search_url(query), wait_until="domcontentloaded", timeout=30000)
         page.bring_to_front()
-        # Click the first video result (a real click, not a fake one).
+        # YouTube renders results after the page loads, and sometimes shows a
+        # consent dialog first — dismiss it, wait for real results, then click
+        # the first video. Try several selectors in order; if none work,
+        # fall back to opening the first result via its href.
+        clicked = False
         try:
-            page.locator("ytd-video-renderer a#video-title").first.click(timeout=8000)
+            for btn_text in ("Accept all", "Reject all"):
+                try:
+                    page.get_by_role("button", name=btn_text, exact=False).first.click(timeout=3000)
+                    break
+                except Exception:
+                    continue
         except Exception:
-            pass  # search results are still showing even if the click misses
-        return f"Playing '{query}' on YouTube"
+            pass
+        try:
+            page.locator("ytd-video-renderer").first.wait_for(state="visible", timeout=15000)
+        except Exception:
+            pass
+        for selector in (
+            "ytd-video-renderer a#video-title",
+            "a#video-title",
+            "ytd-video-renderer a#thumbnail",
+            "a#thumbnail",
+        ):
+            try:
+                page.locator(selector).first.click(timeout=5000)
+                clicked = True
+                break
+            except Exception:
+                continue
+        if not clicked:
+            try:
+                href = page.locator("ytd-video-renderer a#video-title").first.get_attribute("href", timeout=5000)
+                if href:
+                    page.goto("https://www.youtube.com" + href, wait_until="domcontentloaded", timeout=30000)
+                    clicked = True
+            except Exception:
+                pass
+        if clicked:
+            return f"Playing '{query}' on YouTube"
+        return f"Opened YouTube results for '{query}' — couldn't click the first video, click it yourself"
 
     if name == "open_website":
         _open_in_browser(action["url"])

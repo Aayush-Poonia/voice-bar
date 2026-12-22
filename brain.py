@@ -94,6 +94,9 @@ def parse_local(command):
     m = re.search(r"play\s+(.+?)\s+on\s+youtube", low)
     if m:
         return {"action": "play_youtube", "query": m.group(1).strip()}
+    m = re.search(r"^play\s+(.+)", low)
+    if m:
+        return {"action": "play_youtube", "query": m.group(1).strip()}
     m = re.search(r"(?:play|search)\s+(.+?)\s+on\s+youtube", low)
     if m:
         return {"action": "open_youtube_search", "query": m.group(1).strip()}
