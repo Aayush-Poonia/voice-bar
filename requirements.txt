@@ -1,0 +1,12 @@
+# Voice Bar — Windows desktop assistant bar
+# Install:  pip install -r requirements.txt
+# Then:     playwright install chromium
+# On Windows, PyAudio needs a wheel — if plain pip fails, use:
+#           pip install pipwin && pipwin install pyaudio
+
+groq>=0.11.0
+python-dotenv>=1.0.0
+SpeechRecognition>=3.10.0
+PyAudio>=0.2.14
+playwright>=1.40.0
+pyautogui>=0.9.54
