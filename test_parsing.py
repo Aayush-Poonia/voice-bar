@@ -12,7 +12,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from brain import SessionContext, _validate, parse_local
+from brain import (ConversationMemory, SessionContext, _validate, chat,
+                   confirmation_for, is_conversational, local_chat_reply,
+                   parse_local)
 
 CASES = [
     ("open youtube and search lofi music",
@@ -71,8 +73,10 @@ CONTEXT_CASES = [
 
 # Tab / browser-navigation cases.
 TAB_CASES = [
-    ("new tab", {"action": "new_tab"}),
-    ("open a new tab", {"action": "new_tab"}),
+    ("new tab", {"action": "new_tab", "url": "https://www.google.com"}),
+    ("open a new tab", {"action": "new_tab", "url": "https://www.google.com"}),
+    ("open new tab", {"action": "new_tab", "url": "https://www.google.com"}),
+    ("open new", {"action": "new_tab", "url": "https://www.google.com"}),
     ("open youtube in a new tab", {"action": "new_tab", "url": "youtube.com"}),
     ("open github.com in a new tab", {"action": "new_tab", "url": "github.com"}),
     ("close this tab", {"action": "close_tab"}),
@@ -273,7 +277,7 @@ VALIDATE_CASES = [
      {"action": "play_result", "index": 3}),
     ({"action": "play_result", "index": 0},
      {"action": "unknown", "text": ""}),
-    ({"action": "new_tab"}, {"action": "new_tab"}),
+    ({"action": "new_tab"}, {"action": "new_tab", "url": "https://www.google.com"}),
     ({"action": "new_tab", "url": "youtube.com"},
      {"action": "new_tab", "url": "https://youtube.com"}),
     ({"action": "switch_tab", "index": 2},
@@ -347,6 +351,121 @@ CONTEXT_NEW_CASES = [
 ]
 
 
+# v6 — conversational chat: greetings / small talk / questions are
+# chat, not unknown, and real commands are NOT misread as chat.
+CHAT_CASES = [
+    ("hi", {"action": "chat", "text": "hi"}),
+    ("hello", {"action": "chat", "text": "hello"}),
+    ("hey", {"action": "chat", "text": "hey"}),
+    ("how are you", {"action": "chat", "text": "how are you"}),
+    ("how are you doing", {"action": "chat", "text": "how are you doing"}),
+    ("tell me a joke", {"action": "chat", "text": "tell me a joke"}),
+    ("what can you do", {"action": "chat", "text": "what can you do"}),
+    ("who are you", {"action": "chat", "text": "who are you"}),
+    ("what's your name", {"action": "chat", "text": "what's your name"}),
+    ("good morning", {"action": "chat", "text": "good morning"}),
+    ("thanks", {"action": "chat", "text": "thanks"}),
+    ("thank you", {"action": "chat", "text": "thank you"}),
+    ("bye", {"action": "chat", "text": "bye"}),
+    ("what is the capital of india?",
+     {"action": "chat", "text": "what is the capital of india?"}),
+    ("why is the sky blue?",
+     {"action": "chat", "text": "why is the sky blue?"}),
+    # Commands must NOT become chat.
+    ("play arijit singh on youtube",
+     {"action": "play_youtube", "query": "arijit singh"}),
+    ("open youtube", {"action": "open_website", "url": "https://www.youtube.com"}),
+    ("pause", {"action": "video_pause"}),
+    ("what time is it", {"action": "tell_time"}),
+    ("what is the date today", {"action": "tell_date"}),
+]
+
+# Local (no-Groq) chat replies — deterministic, no key needed.
+LOCAL_CHAT_CASES = [
+    ("hi", "Hey!"),
+    ("how are you", "doing great"),
+    ("tell me a joke", None),  # any joke from the list is fine
+    ("what can you do", "YouTube"),
+    ("who are you", "Voice Bar"),
+    ("thanks", "Anytime"),
+    ("bye", "Bye"),
+    ("good morning", "Good"),  # reply is time-aware: Good morning/afternoon/evening
+]
+
+# Spoken confirmations: said/shown BEFORE the action runs.
+CONFIRMATION_CASES = [
+    ({"action": "play_youtube", "query": "arijit singh"},
+     "Playing 'arijit singh' for you…"),
+    ({"action": "play_result", "index": 1},
+     "Playing the first video for you…"),
+    ({"action": "open_youtube_search", "query": "lofi"},
+     "Searching YouTube for 'lofi'…"),
+    ({"action": "search_web", "query": "python"},
+     "Searching the web for 'python'…"),
+    ({"action": "open_website", "url": "https://www.youtube.com"},
+     "Opening www.youtube.com for you…"),
+    ({"action": "open_search_result", "index": 1},
+     "Here's the first result — opening it for you…"),
+    ({"action": "open_search_result", "text": "github"},
+     "Opening the 'github' result for you…"),
+    ({"action": "video_pause"}, "Pausing the video…"),
+    ({"action": "video_resume"}, "Playing the video…"),
+    ({"action": "video_fullscreen"}, "Going fullscreen…"),
+    ({"action": "video_skip_ad"}, "Skipping the ad…"),
+    ({"action": "video_like"}, "Liking this video…"),
+    ({"action": "video_save"}, "Saving this video for you…"),
+    ({"action": "fill_form", "field": "name", "value": "Aayush"},
+     "Filling in name…"),
+    ({"action": "click_text", "text": "login"}, "Clicking 'login'…"),
+    ({"action": "new_tab"}, "Opening a new tab with Google…"),
+    ({"action": "close_tab"}, "Closing this tab…"),
+    ({"action": "screenshot_page"}, "Taking a screenshot…"),
+    ({"action": "set_timer", "minutes": 5, "note": ""},
+     "Setting a timer for 5 minutes…"),
+    ({"action": "set_timer", "minutes": 10, "note": "stretch"},
+     "Setting a timer for 10 minutes — stretch…"),
+    ({"action": "chat", "text": "hi"}, ""),
+    ({"action": "unknown", "text": "blah"}, ""),
+]
+
+# Validator: chat passes through, empty chat does not.
+CHAT_VALIDATE_CASES = [
+    ({"action": "chat", "text": "hi"}, {"action": "chat", "text": "hi"}),
+    ({"action": "chat", "text": ""}, {"action": "unknown", "text": ""}),
+]
+
+
+# v6 fixes — "open browser", browser fullscreen, new tab = Google.
+OPEN_BROWSER_CASES = [
+    ("open browser", {"action": "open_browser"}),
+    ("open the browser", {"action": "open_browser"}),
+    ("open chrome", {"action": "open_browser"}),
+    ("show the browser", {"action": "open_browser"}),
+]
+
+BROWSER_FULLSCREEN_CASES = [
+    # (command, on_video, expected)
+    ("fullscreen the browser", False, {"action": "browser_fullscreen"}),
+    ("make the browser fullscreen", False, {"action": "browser_fullscreen"}),
+    ("fullscreen the browser", True, {"action": "browser_fullscreen"}),
+    ("fullscreen", False, {"action": "browser_fullscreen"}),
+    ("fullscreen", True, {"action": "video_fullscreen"}),
+    ("full screen", False, {"action": "browser_fullscreen"}),
+    ("exit fullscreen", False, {"action": "browser_exit_fullscreen"}),
+    ("exit fullscreen", True, {"action": "browser_exit_fullscreen"}),
+    ("unfullscreen", False, {"action": "browser_exit_fullscreen"}),
+]
+
+BROWSER_FULLSCREEN_VALIDATE = [
+    ({"action": "open_browser"}, {"action": "open_browser"}),
+    ({"action": "browser_fullscreen"}, {"action": "browser_fullscreen"}),
+    ({"action": "browser_exit_fullscreen"}, {"action": "browser_exit_fullscreen"}),
+    ({"action": "new_tab"}, {"action": "new_tab", "url": "https://www.google.com"}),
+    ({"action": "new_tab", "url": "github.com"},
+     {"action": "new_tab", "url": "https://github.com"}),
+]
+
+
 def main():
     passed = failed = 0
 
@@ -366,7 +485,42 @@ def main():
     for command, expected in BROWSER_CASES:
         check(f"browser: {command!r}", parse_local(command), expected)
     for command, expected in PLAYER_CASES:
-        check(f"player: {command!r}", parse_local(command), expected)
+        # Player commands are tested with a video open, so "fullscreen"
+        # is video fullscreen (without a video it is browser fullscreen).
+        ctx = SessionContext(last_site="youtube", on_video=True)
+        check(f"player: {command!r}", parse_local(command, ctx), expected)
+    for command, expected in CHAT_CASES:
+        check(f"chat: {command!r}", parse_local(command), expected)
+    for command, expected in OPEN_BROWSER_CASES:
+        check(f"open-browser: {command!r}", parse_local(command), expected)
+    for command, on_video, expected in BROWSER_FULLSCREEN_CASES:
+        ctx = SessionContext(on_video=on_video)
+        check(f"browser-fullscreen({on_video}): {command!r}",
+              parse_local(command, ctx), expected)
+    for command, needle in LOCAL_CHAT_CASES:
+        reply, used_llm = chat(command)
+        if needle is None:
+            check(f"local-chat: {command!r}", reply in __import__("brain").JOKES, True)
+        else:
+            check(f"local-chat: {command!r}", needle in reply, True)
+        check(f"local-chat-no-llm: {command!r}", used_llm, False)
+    # Conversation memory keeps the last 6 exchanges, in order.
+    mem = ConversationMemory()
+    for i in range(8):
+        mem.add(f"msg {i}", f"reply {i}")
+    check("memory keeps last 6", len(mem), 6)
+    check("memory oldest kept", mem.exchanges[0]["user"], "msg 2")
+    check("memory as_messages", mem.as_messages()[0],
+          {"role": "user", "content": "msg 2"})
+    check("is_conversational hi", is_conversational("hi"), True)
+    check("is_conversational play", is_conversational("play lofi"), False)
+    check("is_conversational question", is_conversational("why is the sky blue?"), True)
+    for action, expected in CONFIRMATION_CASES:
+        check(f"confirmation: {action}", confirmation_for(action), expected)
+    for raw, expected in CHAT_VALIDATE_CASES:
+        check(f"validate-chat: {raw}", _validate(raw), expected)
+    for raw, expected in BROWSER_FULLSCREEN_VALIDATE:
+        check(f"validate-browser-fs: {raw}", _validate(raw), expected)
     for command, expected in RESULT_CASES:
         check(f"result: {command!r}", parse_local(command), expected)
     for command, site, results_page, query, expected in CLICK_PLAY_CASES:

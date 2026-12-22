@@ -56,7 +56,10 @@ Allowed actions (use exactly these names):
 - {"action": "open_search_result", "text": "github"}   — open the result whose title/link matches this text
 - {"action": "play_result", "index": 1}                — play the Nth video ALREADY on screen (YouTube results page open, no new search)
 - {"action": "type_search", "text": "..."}             — type into the search box on the open page and press Enter
-- {"action": "new_tab"} / {"action": "new_tab", "url": "..."} — open a new tab (optionally with a site)
+- {"action": "new_tab"} / {"action": "new_tab", "url": "..."} — open a new tab (optionally with a site; no URL = Google homepage, never a blank tab)
+- {"action": "open_browser"}                          — open / bring to front the CDP Chrome browser window
+- {"action": "browser_fullscreen"}                    — fullscreen the whole browser window (F11)
+- {"action": "browser_exit_fullscreen"}               — exit browser fullscreen
 - {"action": "close_tab"} / {"action": "close_browser"} — close the current tab / the whole browser
 - {"action": "switch_tab", "index": 2}                 — switch to tab 2
 - {"action": "next_tab"} / {"action": "prev_tab"}      — next / previous tab
@@ -75,7 +78,14 @@ Examples:
 "open youtube and search lofi music" -> {"action": "open_youtube_search", "query": "lofi music"}
 "play arijit singh songs on youtube" -> {"action": "play_youtube", "query": "arijit singh songs"}
 "pause" -> {"action": "video_pause"}
-"fullscreen" -> {"action": "video_fullscreen"}
+"fullscreen" (a video is playing) -> {"action": "video_fullscreen"}
+"fullscreen" (no video is playing) -> {"action": "browser_fullscreen"}
+"fullscreen the browser" -> {"action": "browser_fullscreen"}
+"exit fullscreen" -> {"action": "browser_exit_fullscreen"}
+"open browser" -> {"action": "open_browser"}
+"open chrome" -> {"action": "open_browser"}
+"open new" -> {"action": "new_tab", "url": "https://www.google.com"}
+"open new tab" -> {"action": "new_tab", "url": "https://www.google.com"}
 "skip ad" -> {"action": "video_skip_ad"}
 "like this video" -> {"action": "video_like"}
 "save this video" -> {"action": "video_save"}
@@ -121,6 +131,298 @@ named means search/play it ON THE CURRENT SITE (see context below).
 """
 
 SAFE_APPS = {"calculator", "notepad", "chrome", "edge", "spotify", "whatsapp"}
+
+# ---------------------------------------------------------------------------
+# v6 — conversational AI
+# ---------------------------------------------------------------------------
+# Voice Bar is not just a command parser any more: if Aayush just talks
+# to it ("hi", "how are you", "tell me a joke", "what can you do", any
+# question that is not a browser/app command) it should reply like an
+# assistant — friendly, short, in his language (Roman Hinglish-friendly
+# English). Groq answers when a key is available; otherwise small
+# built-in replies cover the common cases. Conversation memory keeps
+# the last ~6 exchanges so "and what about tomorrow?" still makes sense.
+
+CHAT_SYSTEM_PROMPT = """You are Voice Bar, a friendly desktop voice assistant on Windows.
+You help the user with their computer: opening YouTube, searching,
+playing videos, filling forms, clicking things, taking screenshots,
+setting timers. You are warm, short and natural — like a helpful
+friend, not a manual. Reply in plain English (a little Roman Hinglish
+is fine if the user uses it), 1-3 short sentences, no bullet lists
+unless the user asks what you can do. Never claim you can do things
+you cannot (no passwords, payments, logins or purchases). If asked
+who made you, say Aayush built you as his desktop assistant."""
+
+JOKES = [
+    "Why do programmers prefer dark mode? Because light attracts bugs! 😄",
+    "I asked the Wi-Fi for a joke once. It said: I'm not in the mood, I'm feeling a bit disconnected.",
+    "Why did the developer go broke? Because he used up all his cache!",
+    "There are only 10 kinds of people: those who understand binary and those who don't.",
+    "Why do Java developers wear glasses? Because they don't C#!",
+]
+
+# (regex, local reply) — used when Groq is unavailable. "{time}"/"{date}"
+# are filled in by local_chat_reply().
+_LOCAL_CHAT = [
+    (r"^(hi+|hello+|hey+|hii+|namaste|yo|hola)\b",
+     "Hey! 👋 Great to hear from you. What should we do — play something on YouTube, search the web, or just chat?"),
+    (r"\bgood\s+(morning|afternoon|evening)\b",
+     "Good {daypart}! ☀️ Hope your day's going well. Want me to play some music or open something for you?"),
+    (r"\bhow\s+are\s+you\b|\bhow'?s\s+it\s+going\b|\bhow\s+are\s+u\b",
+     "I'm doing great, thanks for asking! Ready whenever you are — just tell me what to do. 😊"),
+    (r"\b(who\s+are\s+you|what'?s\s+your\s+name|your\s+name|who\s+made\s+you|who\s+created\s+you)\b",
+     "I'm Voice Bar — your desktop assistant. Aayush built me to listen, talk and do things in the browser for you. 🎙️"),
+    (r"\bwhat\s+can\s+you\s+do\b|\bwhat\s+do\s+you\s+do\b|\bhelp\b|\byour\s+(features|commands)\b",
+     "I can open YouTube and play videos, search Google, pause / fullscreen / like / save videos, open new tabs, fill forms, take screenshots, copy links, set timers — and just chat with you like this. Try 'play Arijit Singh on YouTube'!"),
+    (r"\btell\s+me\s+a\s+joke\b|\bmake\s+me\s+laugh\b|\bjoke\b",
+     None),  # joke picked at call time (rotates through JOKES)
+    (r"\b(thank\s+you|thanks|shukriya|dhanyavad)\b",
+     "Anytime! 😊 That's what I'm here for."),
+    (r"\b(bye|goodbye|good\s*night|see\s+you|tata)\b",
+     "Bye! 👋 I'll be right here on your screen whenever you need me."),
+    (r"\b(i\s+love\s+you|you'?re\s+(great|awesome|amazing|the\s+best))\b",
+     "Aww, thank you! 🥰 You're pretty great yourself. Now, what should we do?"),
+    (r"\b(i'?m\s+)?(bored|feeling\s+low|sad|tired)\b",
+     "Sorry to hear that. How about some music? Say 'play lofi music on YouTube' and I'll put something on for you. 🎵"),
+    (r"\bweather\b",
+     "I can't check the weather right now — I don't have a weather connection. But I can open a weather site for you if you like — just say 'open weather'."),
+]
+
+
+def is_conversational(text):
+    """True if the message is small talk / a question, not a command.
+
+    Used before the command parser's catch-alls, so 'hi' / 'how are
+    you' / 'tell me a joke' become chat instead of unknown, while
+    real commands (play, open, click, pause, search, fill…) are not
+    affected — those are matched by the command parser first.
+    """
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    # Greetings / small talk / questions about the assistant itself.
+    if re.search(r"^(hi+|hello+|hey+|hii+|namaste|yo|hola)\b", low):
+        return True
+    if re.search(r"\b(good\s+(morning|afternoon|evening)|how\s+are\s+you|"
+                 r"how'?s\s+it\s+going|who\s+are\s+you|what'?s\s+your\s+name|"
+                 r"who\s+made\s+you|what\s+can\s+you\s+do|tell\s+me\s+a\s+joke|"
+                 r"make\s+me\s+laugh|thank\s+you|thanks|bye|goodbye|good\s*night|"
+                 r"i\s+love\s+you|you'?re\s+great|i'?m\s+bored)\b", low):
+        return True
+    # A plain question that is not a command: ends with "?" and does
+    # not start with a command verb.
+    if low.endswith("?") and not re.match(
+            r"^(open|play|search|click|fill|type|press|scroll|pause|"
+            r"close|switch|go|take|copy|set|show|clear|wait|refresh|"
+            r"mute|unmute|like|save|skip|new|list|read|remind)\b", low):
+        return True
+    return False
+
+
+def local_chat_reply(text, memory=None):
+    """Built-in reply when Groq is unavailable. Returns str or None."""
+    import datetime as _dt
+    low = (text or "").strip().lower()
+    for pattern, reply in _LOCAL_CHAT:
+        if re.search(pattern, low):
+            if reply is None:  # joke — rotate through the list
+                idx = 0
+                if memory is not None:
+                    idx = sum(1 for m in memory.exchanges
+                              if "joke" in m.get("user", "").lower()) % len(JOKES)
+                return JOKES[idx]
+            now = _dt.datetime.now()
+            daypart = ("morning" if now.hour < 12 else
+                       "afternoon" if now.hour < 17 else "evening")
+            return reply.format(daypart=daypart,
+                                time=now.strftime("%I:%M %p"),
+                                date=now.strftime("%A, %d %B %Y"))
+    return None
+
+
+class ConversationMemory:
+    """Short chat memory: the last ~6 exchanges (user + assistant).
+
+    Kept in main.py's VoiceBar instance and passed to chat(); Groq
+    gets it as message history so replies stay in context.
+    """
+
+    MAX_EXCHANGES = 6
+
+    def __init__(self):
+        self.exchanges = []  # [{"user": ..., "reply": ...}]
+
+    def add(self, user_text, reply_text):
+        self.exchanges.append({"user": user_text, "reply": reply_text})
+        self.exchanges = self.exchanges[-self.MAX_EXCHANGES:]
+
+    def as_messages(self):
+        """For the Groq chat API: alternating user/assistant messages."""
+        msgs = []
+        for ex in self.exchanges:
+            msgs.append({"role": "user", "content": ex["user"]})
+            msgs.append({"role": "assistant", "content": ex["reply"]})
+        return msgs
+
+    def __len__(self):
+        return len(self.exchanges)
+
+
+def chat(text, memory=None, client=None, model=None):
+    """Conversational reply. Returns (reply_text, used_llm).
+
+    Groq first (with conversation history); local built-in replies
+    when there is no key / no client / the API fails. Never raises.
+    """
+    key = os.environ.get("GROQ_API_KEY", "").strip()
+    if key or client is not None:
+        try:
+            if client is None:
+                from groq import Groq
+                client = Groq(api_key=key)
+            msgs = [{"role": "system", "content": CHAT_SYSTEM_PROMPT}]
+            if memory is not None:
+                msgs += memory.as_messages()
+            msgs.append({"role": "user", "content": text})
+            resp = client.chat.completions.create(
+                model=model or os.environ.get("GROQ_MODEL", MODEL_PRIMARY),
+                messages=msgs, temperature=0.7, max_tokens=150)
+            reply = (resp.choices[0].message.content or "").strip()
+            if reply:
+                return reply, True
+        except Exception:
+            pass  # fall through to the local replies below
+    reply = local_chat_reply(text, memory)
+    if reply:
+        return reply, False
+    return ("I'm here! 😊 I can chat, or do things for you — try 'play "
+            "something on YouTube', 'search the web for python', or just "
+            "ask me anything."), False
+
+
+# Spoken-style confirmations: said (and shown) BEFORE / WHILE the
+# action runs, so "play this" first says "Playing that for you…"
+# and only then does it. confirmation_for(action) -> str.
+_ORDINALS = {1: "first", 2: "second", 3: "third", 4: "fourth", 5: "fifth",
+             6: "sixth", 7: "seventh", 8: "eighth", 9: "ninth", 10: "tenth"}
+
+
+def confirmation_for(action):
+    """Natural spoken confirmation for an action, or '' for chat/unknown."""
+    if not isinstance(action, dict):
+        return ""
+    name = action.get("action")
+    q = str(action.get("query", "") or "").strip()
+    t = str(action.get("text", "") or "").strip()
+    if name == "open_youtube_search":
+        return f"Searching YouTube for '{q}'…"
+    if name == "play_youtube":
+        return f"Playing '{q}' for you…"
+    if name == "play_result":
+        idx = int(action.get("index", 1) or 1)
+        return f"Playing the {_ORDINALS.get(idx, str(idx))} video for you…"
+    if name == "open_website":
+        url = str(action.get("url", "")).replace("https://", "").replace("http://", "").rstrip("/")
+        return f"Opening {url} for you…"
+    if name == "search_web":
+        return f"Searching the web for '{q}'…"
+    if name == "open_app":
+        return f"Opening {action.get('name', 'that')} for you…"
+    if name == "video_pause":
+        return "Pausing the video…"
+    if name == "video_resume":
+        return "Playing the video…"
+    if name == "video_fullscreen":
+        return "Going fullscreen…"
+    if name == "video_skip_ad":
+        return "Skipping the ad…"
+    if name == "video_like":
+        return "Liking this video…"
+    if name == "video_save":
+        return "Saving this video for you…"
+    if name == "video_next":
+        return "Playing the next video…"
+    if name == "video_prev":
+        return "Playing the previous video…"
+    if name == "video_volume_up":
+        return "Turning the volume up…"
+    if name == "video_volume_down":
+        return "Turning the volume down…"
+    if name == "video_mute":
+        return "Muting the video…"
+    if name == "video_unmute":
+        return "Unmuting the video…"
+    if name == "video_forward":
+        return "Skipping forward 10 seconds…"
+    if name == "video_back":
+        return "Going back 10 seconds…"
+    if name == "open_search_result":
+        if t:
+            return f"Opening the '{t}' result for you…"
+        idx = int(action.get("index", 1) or 1)
+        return f"Here's the {_ORDINALS.get(idx, str(idx))} result — opening it for you…"
+    if name == "fill_form":
+        return f"Filling in {action.get('field', 'that')}…"
+    if name == "click_text":
+        return f"Clicking '{t}'…"
+    if name == "type_text":
+        return f"Typing '{t}'…"
+    if name == "type_search":
+        return f"Typing '{t}' in the search box…"
+    if name == "press_key":
+        return f"Pressing {action.get('key', '')}…"
+    if name == "scroll":
+        return f"Scrolling {action.get('direction', 'down')}…"
+    if name == "go_back":
+        return "Going back…"
+    if name == "go_forward":
+        return "Going forward…"
+    if name == "refresh":
+        return "Refreshing the page…"
+    if name == "wait":
+        return f"Waiting {action.get('seconds', 2)} seconds…"
+    if name == "new_tab":
+        url = action.get("url")
+        return f"Opening a new tab{f' with {url}' if url else ' with Google'}…"
+    if name == "open_browser":
+        return "Opening the browser…"
+    if name == "browser_fullscreen":
+        return "Making the browser fullscreen…"
+    if name == "browser_exit_fullscreen":
+        return "Exiting fullscreen…"
+    if name == "close_tab":
+        return "Closing this tab…"
+    if name == "close_browser":
+        return "Closing the browser…"
+    if name == "switch_tab":
+        return f"Switching to tab {action.get('index', 1)}…"
+    if name in ("next_tab", "prev_tab"):
+        return "Switching tabs…"
+    if name == "list_tabs":
+        return "Here are your open tabs…"
+    if name == "screenshot_page":
+        return "Taking a screenshot…"
+    if name == "read_page":
+        return "Reading what's on screen…"
+    if name == "copy_link":
+        return "Copying the link…"
+    if name == "set_timer":
+        mins = action.get("minutes", 0)
+        note = (action.get("note", "") or "").strip()
+        return (f"Setting a timer for {mins} minute{'s' if mins != 1 else ''}"
+                + (f" — {note}" if note else "") + "…")
+    if name == "show_history":
+        return "Showing your history…"
+    if name == "search_history":
+        return f"Searching your history for '{q or t}'…"
+    if name == "clear_history":
+        return "Clearing your history…"
+    if name == "tell_time":
+        return "Checking the time…"
+    if name == "tell_date":
+        return "Checking today's date…"
+    return ""
+
 
 
 class SessionContext:
@@ -246,6 +548,11 @@ def _system_prompt(context=None):
             "video_like, video_save, video_next, video_prev, video_mute, "
             "video_volume_up/down, video_forward/back) only make sense when "
             "a video IS open — if no video is open, reply unknown instead. "
+            "'fullscreen' with no video open is browser_fullscreen (F11 on "
+            "the whole browser window), and 'fullscreen the browser' is "
+            "always browser_fullscreen. 'open browser' opens/brings to "
+            "front the browser window; 'open new' / 'new tab' opens a new "
+            "tab with Google (never blank). "
             "'open the first result' / 'open result N' / 'open the <site> "
             "result' / 'open it' only make sense when a search results page "
             "is open — use open_search_result with index or text.\n"
@@ -285,6 +592,9 @@ def _validate(action):
         return {"action": "open_app", "name": app} if app in SAFE_APPS else {"action": "unknown", "text": ""}
     if name in ("tell_time", "tell_date", "go_back"):
         return {"action": name}
+    if name == "chat":
+        text = str(action.get("text", "")).strip()
+        return {"action": "chat", "text": text} if text else {"action": "unknown", "text": ""}
     if name in ("go_forward", "refresh", "close_tab", "close_browser",
                 "next_tab", "prev_tab", "list_tabs"):
         return {"action": name}
@@ -292,7 +602,8 @@ def _validate(action):
         url = str(action.get("url", "")).strip()
         if url and not url.startswith(("http://", "https://")):
             url = "https://" + url
-        return {"action": "new_tab", "url": url} if url else {"action": "new_tab"}
+        # A new tab is never blank: no URL given = Google homepage.
+        return {"action": "new_tab", "url": url or "https://www.google.com"}
     if name == "switch_tab":
         try:
             index = int(action.get("index", 1))
@@ -321,6 +632,8 @@ def _validate(action):
                 "video_skip_ad", "video_like", "video_save", "video_next",
                 "video_prev", "video_volume_up", "video_volume_down",
                 "video_mute", "video_unmute", "video_forward", "video_back"):
+        return {"action": name}
+    if name in ("open_browser", "browser_fullscreen", "browser_exit_fullscreen"):
         return {"action": name}
     if name == "open_search_result":
         text = str(action.get("text", "")).strip()
@@ -390,6 +703,12 @@ def parse_local(command, context=None):
     if re.search(r"\b(what'?s the date|what is the date|what date is it|today'?s date|tell me the date)\b", low):
         return {"action": "tell_date"}
 
+    # v6 — conversational: greetings / small talk / plain questions are
+    # chat, not commands. Checked early so "hi" never becomes unknown
+    # and "how are you" never falls through to a click/type pattern.
+    if is_conversational(text):
+        return {"action": "chat", "text": text}
+
     # --- New in v4: screenshots, page reading, link, timers, history ---
     # These must come before the generic search/open patterns below.
     m = re.search(r"set\s+(?:a\s+)?timer\s+for\s+(\d+)\s*(?:minutes?|mins?)\b", low)
@@ -434,14 +753,24 @@ def parse_local(command, context=None):
             return {"action": "play_youtube", "query": ctx.last_query}
         return {"action": "unknown", "text": text}
 
+    # --- "open browser" — must launch / show the CDP Chrome window.
+    # Checked BEFORE the open_app rule below, so "open chrome" does
+    # not become a plain desktop-app launch that does nothing visible.
+    if low.strip() in ("open browser", "open the browser", "open chrome",
+                       "show the browser", "bring up the browser",
+                       "open the chrome", "show chrome"):
+        return {"action": "open_browser"}
+
     # --- Tabs (full browser) ---
     m = re.search(r"open\s+(?:the\s+)?(.+?)\s+in\s+(?:a\s+)?new\s+tab\b", low)
     if m:
         site = m.group(1).strip()
         url = site if re.search(r"\.[a-z]{2,}", site) else site + ".com"
         return {"action": "new_tab", "url": url}
-    if low.strip() in ("new tab", "open a new tab", "open new tab"):
-        return {"action": "new_tab"}
+    if low.strip() in ("new tab", "open a new tab", "open new tab",
+                       "open new", "open a new page"):
+        # Never a blank tab: a new tab opens Google by default.
+        return {"action": "new_tab", "url": "https://www.google.com"}
     if low.strip() in ("close this tab", "close tab", "close current tab",
                        "close the tab"):
         return {"action": "close_tab"}
@@ -473,10 +802,16 @@ def parse_local(command, context=None):
     if m:
         return {"action": "type_search", "text": m.group(1).strip()}
 
-    # --- YouTube player controls (only meaningful on a video page;
-    # the runner reports clearly if no video is open) ---
+    # --- Fullscreen: video vs the whole browser ---
+    # "exit fullscreen" / "unfullscreen" — leave fullscreen, video or browser.
+    if re.search(r"\b(exit|leave|close)\s+(full\s*screen|fullscreen)\b|\bunfullscreen\b|\bexit\s+full\s*screen\b", low):
+        return {"action": "browser_exit_fullscreen"}
     if re.search(r"\b(full\s*screen|fullscreen)\b", low):
-        return {"action": "video_fullscreen"}
+        if "browser" in low:
+            return {"action": "browser_fullscreen"}
+        # "fullscreen" on its own: video fullscreen if a video is
+        # playing, otherwise the whole browser (F11).
+        return {"action": "video_fullscreen"} if ctx.on_video else {"action": "browser_fullscreen"}
     if re.search(r"\bskip\s+(the\s+)?ads?\b", low):
         return {"action": "video_skip_ad"}
     if re.search(r"\b(like(\s+(this|the)\s+video)?|thumbs\s*up)\b", low):
@@ -569,6 +904,18 @@ def parse_local(command, context=None):
         return {"action": "open_youtube_search", "query": m.group(1).strip()}
     if low.strip() in ("open youtube", "go to youtube"):
         return {"action": "open_website", "url": "https://www.youtube.com"}
+
+    # "play this" / "play that" — the thing on screen, not a search
+    # for the word "this". On a video page it resumes; on a results
+    # page it plays the first video; otherwise it replays the last search.
+    if low.strip() in ("play this", "play that", "play it"):
+        if ctx.on_video:
+            return {"action": "video_resume"}
+        if ctx.on_search_results == "youtube":
+            return {"action": "play_result", "index": 1}
+        if ctx.last_query:
+            return {"action": "play_youtube", "query": ctx.last_query}
+        return {"action": "unknown", "text": text}
 
     # "play X" with no site named: on YouTube it is always a video.
     m = re.search(r"^play\s+(.+)", low)

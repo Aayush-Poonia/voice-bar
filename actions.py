@@ -871,16 +871,73 @@ def execute(action, context=None):
         _open_in_browser(url)
         return f"Searching the web for '{action['query']}'", ctx
 
+    # --- "open browser": launch / bring the CDP Chrome to front ---
+    if name == "open_browser":
+        try:
+            page = _get_page()  # launches the CDP browser if needed
+            try:
+                page.bring_to_front()
+            except Exception:
+                pass
+            url = (page.url or "").strip()
+            if not url or url in ("about:blank", "chrome://newtab/"):
+                page.goto("https://www.google.com", wait_until="domcontentloaded",
+                          timeout=30000)
+                url = page.url
+            ctx.last_url = url
+            return f"Browser is open — {tab_status() or url}.", ctx
+        except Exception as exc:
+            return f"Couldn't open the browser: {exc}", ctx
+
+    if name == "browser_fullscreen":
+        page = _current_page()
+        if page is None:
+            # No browser yet: open it first, then fullscreen it.
+            try:
+                page = _get_page()
+            except Exception as exc:
+                return f"Couldn't open the browser to fullscreen it: {exc}", ctx
+        try:
+            page.bring_to_front()
+            page.keyboard.press("F11")
+            page.wait_for_timeout(600)
+        except Exception:
+            pass
+        # Fallback: element fullscreen on the document (works even if
+        # the F11 key is swallowed by the window manager).
+        try:
+            page.evaluate("() => { if (!document.fullscreenElement && "
+                          "document.documentElement.requestFullscreen) "
+                          "document.documentElement.requestFullscreen(); }")
+        except Exception:
+            pass
+        return "Browser is now fullscreen — say 'exit fullscreen' to leave it.", ctx
+
+    if name == "browser_exit_fullscreen":
+        page = _current_page()
+        if page is None:
+            return "The browser isn't open, so there's nothing to un-fullscreen.", ctx
+        try:
+            page.evaluate("() => { if (document.fullscreenElement) document.exitFullscreen(); }")
+        except Exception:
+            pass
+        try:
+            page.keyboard.press("Escape")
+            page.keyboard.press("F11")
+        except Exception:
+            pass
+        return "Exited fullscreen.", ctx
+
     # --- Tabs: the browser is a full browser now (CDP, real Chrome) ---
     if name == "new_tab":
-        url = action.get("url") or None
+        # A new tab is never blank: no URL given = Google homepage.
+        url = action.get("url") or "https://www.google.com"
         try:
             page = _new_tab(url)
             mgr = _manager()
-            if url:
-                ctx.update_from_action({"action": "open_website", "url": url})
-            return (f"Opened a new tab — {mgr.tab_status()}."
-                    + (f" Opened {url}." if url else "")), ctx
+            ctx.update_from_action({"action": "open_website", "url": url})
+            label = "Google" if "google.com" in url else url
+            return f"Opened a new tab with {label} — {mgr.tab_status()}.", ctx
         except Exception as exc:
             return f"Couldn't open a new tab: {exc}", ctx
 

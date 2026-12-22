@@ -1,8 +1,17 @@
-"""Voice Bar — futuristic assistant bar (v4).
+"""Voice Bar — floating assistant bar (v6).
 
-A dark glassy bar pinned to the top of your Windows screen, with a
-neon accent glow, animated mic waveform, slide-in on launch, and an
-expandable panel (history, context, quick-action chips, accent themes).
+A FLOATING pill bar: borderless, semi-transparent dark glass, soft
+shadow, rounded pill shape, draggable anywhere on screen, with a
+subtle floating/breathing animation, neon accent glow and an animated
+mic waveform. It is conversational now: talk to it ("hi", "how are
+you", "tell me a joke", "what can you do") and it replies like an
+assistant (Groq, with short conversation memory; built-in replies
+when Groq is down) — replies show as text in the bar itself, in a
+chat area in the panel.
+
+Every action also gets a spoken-style confirmation FIRST ("Playing
+that for you…", "Opening YouTube…") shown in the bar, and only then
+does it run in the browser.
 
 WhisperFlow-style: continuous Loop listening + session context, so
 "open youtube" then "search arijit singh" searches ON YouTube.
@@ -35,7 +44,8 @@ except ImportError:
     pass  # dotenv not installed yet; env vars still work if set directly
 
 from actions import _current_page, execute, tab_status
-from brain import SessionContext, parse_command, parse_local
+from brain import (ConversationMemory, SessionContext, chat,
+                   confirmation_for, parse_command, parse_local)
 
 # Saying any of these while the loop is running stops the loop.
 STOP_PHRASES = ("stop listening", "stop loop", "stop voice bar", "quit listening")
@@ -95,14 +105,22 @@ class VoiceBar(tk.Tk):
 
         self.title("Voice Bar")
         self.configure(bg=BG)
-        self.overrideredirect(True)  # borderless = futuristic glass bar
+        # Floating pill: borderless, semi-transparent, always on top.
+        self.overrideredirect(True)  # no title bar / border = floating pill
         self.attributes("-topmost", True)
+        try:
+            self.attributes("-alpha", 0.96)  # semi-transparent glass
+        except Exception:
+            pass
         self.resizable(False, False)
 
-        # One session context for the whole run — typing and voice
-        # share it, so "open youtube" (typed) + "search X" (spoken)
-        # still searches on YouTube.
+        # One session context + one conversation memory for the run —
+        # typing and voice share both, so chat and commands stay in
+        # context ("open youtube" then "search X" still searches YouTube,
+        # and "and what about tomorrow?" still makes sense).
         self.context = SessionContext()
+        self.chat_memory = ConversationMemory()
+        self.chat_messages = []  # {"time", "who", "text"} — shown in panel
         self.loop_running = False
         self._loop_stop = threading.Event()
         self._loop_thread = None
@@ -112,10 +130,14 @@ class VoiceBar(tk.Tk):
         self._anim_phase = 0
         self._state = "idle"       # idle | listening | thinking | success | error
         self._timers = []
+        self._drag = None          # (x, y) where a drag started, or None
+        self._slide_done = False
 
         screen_w = self.winfo_screenwidth()
-        self._bar_w, self._bar_h = 720, 64
+        self._bar_w, self._bar_h = 760, 88  # pill: bar row + reply bubble + status
         self._x = (screen_w - self._bar_w) // 2
+        self._y = 24               # floating: 24px below the top edge
+        self._float_base_y = 24
         # Slide-in on launch: start above the screen, glide down.
         self.geometry(f"{self._bar_w}x{self._bar_h}+{self._x}+-90")
         self._slide_y = -90
@@ -140,6 +162,7 @@ class VoiceBar(tk.Tk):
         self.cfg["accent"] = name
         _save_config(self.cfg)
         self._glow_frame.config(bg=self.accent)
+        self.reply.config(fg=self.accent)
         self.mic_btn.config(bg=self.accent, fg="#0b0f1e")
         self.loop_btn.config(bg=self.accent2 if self.loop_running else self.accent)
         self.go_btn.config(bg=self.glow)
@@ -148,15 +171,35 @@ class VoiceBar(tk.Tk):
 
     def _slide_in(self):
         """Glide the bar down from above the screen on launch."""
-        if self._slide_y < 8:
+        if self._slide_y < self._float_base_y:
             self._slide_y += 9
+            self._y = self._slide_y
             self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+{self._slide_y}")
             self.after(15, self._slide_in)
         else:
-            self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+8")
+            self._y = self._float_base_y
+            self._slide_done = True
+            self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+{self._y}")
 
     def _current_height(self):
-        return self._bar_h + (280 if self._panel_open else 0)
+        return self._bar_h + (340 if self._panel_open else 0)
+
+    # --- dragging the floating bar -------------------------------------
+    def _start_drag(self, event):
+        self._drag = (event.x_root, event.y_root, self._x, self._y)
+
+    def _drag(self, event):
+        if not self._drag:
+            return
+        dx = event.x_root - self._drag[0]
+        dy = event.y_root - self._drag[1]
+        self._x = max(0, self._drag[2] + dx)
+        self._y = max(0, self._drag[3] + dy)
+        self._float_base_y = self._y  # breathing floats around here now
+        self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+{self._y}")
+
+    def _end_drag(self, _event=None):
+        self._drag = None
 
     def _anim_tick(self):
         """Lightweight canvas animation: mic waveform + pulsing glow.
@@ -187,6 +230,14 @@ class VoiceBar(tk.Tk):
             self._glow_frame.config(
                 bg=self.accent if self._state == "listening" else self.accent2)
             self._glow_frame.config(highlightthickness=0)
+        # Breathing: the floating bar gently bobs ±2px once it has
+        # slid in (not while the user is dragging it).
+        if self._slide_done and not self._drag:
+            bob = int(round(2 * math.sin(phase * 0.08)))
+            new_y = self._float_base_y + bob
+            if new_y != self._y:
+                self._y = new_y
+                self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+{self._y}")
         self.after(80, self._anim_tick)
 
     # --- UI ------------------------------------------------------------
@@ -199,6 +250,12 @@ class VoiceBar(tk.Tk):
 
         bar = tk.Frame(self._inner, bg=BG)
         bar.pack(fill="x", padx=6, pady=4)
+        # Drag the floating bar anywhere: grab the bar, orb or waveform.
+        for widget in (bar,):
+            widget.bind("<ButtonPress-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
+        self._drag_widgets = [bar]
 
         # Animated orb / logo.
         self.orb = tk.Canvas(bar, width=34, height=34, bg=BG,
@@ -247,6 +304,15 @@ class VoiceBar(tk.Tk):
         tk.Button(bar, text="✕", command=self._on_close, bg=BG, fg=MUTED,
                   font=("Segoe UI", 11), relief="flat", bd=0).pack(side="left", padx=2)
 
+        # Reply bubble — the assistant's reply as TEXT on the bar
+        # itself (v6). Shown even when the panel is closed, so in text
+        # mode you read the answer right here, not just in a status line.
+        self.reply = tk.Label(self._inner,
+                              text="👋 Hi! I'm Voice Bar — ask me anything, or tell me what to do.",
+                              bg=BG, fg=self.accent, font=("Segoe UI", 10),
+                              anchor="w", wraplength=730, justify="left")
+        self.reply.pack(fill="x", padx=10, pady=(0, 2))
+
         self.status = tk.Label(self._inner, text="Ready — type, or click 🎤 / 🔁 Loop",
                                bg=BG, fg=MUTED, font=("Segoe UI", 9),
                                anchor="w")
@@ -255,6 +321,24 @@ class VoiceBar(tk.Tk):
         # --- Expandable panel (hidden until ▾) ---
         self.panel = tk.Frame(self._inner, bg=PANEL_BG)
         self._build_panel()
+        # Dragging must work on the whole floating bar, not just one
+        # handle: the borderless (overrideredirect) window has no title
+        # bar to grab, so bind press-drag-release on the bar itself,
+        # its glow frame, inner frame, orb, waveform, reply and status
+        # labels. Entry/buttons are NOT draggable — they need clicks
+        # and typing. The drag code is deliberately simple and robust:
+        # press records the mouse + window position, motion moves the
+        # window by the same delta, release clears the drag. It cannot
+        # be visually tested on Linux (no display), so it uses only
+        # x_root/y_root + geometry(), no platform tricks.
+        for widget in (self._glow_frame, self._inner, self.orb, self.wave,
+                       self.reply, self.status, *self._drag_widgets):
+            try:
+                widget.bind("<ButtonPress-1>", self._start_drag, add="+")
+                widget.bind("<B1-Motion>", self._drag, add="+")
+                widget.bind("<ButtonRelease-1>", self._end_drag, add="+")
+            except Exception:
+                pass
 
     def _build_panel(self):
         # Context + last heard.
@@ -265,6 +349,17 @@ class VoiceBar(tk.Tk):
         self.last_label = tk.Label(self.panel, text="Last heard: —", bg=PANEL_BG,
                                    fg=TEXT, font=("Segoe UI", 9), anchor="w")
         self.last_label.pack(fill="x", padx=10)
+
+        # Chat with Voice Bar (v6) — user messages + assistant replies,
+        # with timestamps. This is the in-bar chat history for text mode.
+        tk.Label(self.panel, text="💬 Chat with Voice Bar", bg=PANEL_BG,
+                 fg=TEXT, font=("Segoe UI", 10, "bold"), anchor="w").pack(
+                     fill="x", padx=10, pady=(6, 0))
+        self.chat_box = tk.Text(self.panel, bg=FIELD_BG, fg=TEXT,
+                                font=("Segoe UI", 9), relief="flat", bd=0,
+                                height=6, wrap="word", state="disabled")
+        self.chat_box.pack(fill="both", expand=True, padx=10, pady=4)
+        self._render_chat()
 
         # Quick-action chips.
         chips = tk.Frame(self.panel, bg=PANEL_BG)
@@ -347,7 +442,7 @@ class VoiceBar(tk.Tk):
         else:
             self.panel.pack_forget()
         h = self._current_height()
-        self.geometry(f"{self._bar_w}x{h}+{self._x}+8")
+        self.geometry(f"{self._bar_w}x{h}+{self._x}+{self._y}")
 
     def toggle_mode(self):
         self.voice_mode = not self.voice_mode
@@ -366,6 +461,35 @@ class VoiceBar(tk.Tk):
         self.entry.delete(0, tk.END)
         self.entry.insert(0, command)
         self.run_command()
+
+    # --- chat (v6) -----------------------------------------------------
+    def _add_chat(self, who, text):
+        """Add one line to the in-bar chat history (with timestamp)."""
+        self.chat_messages.append({"time": time.strftime("%H:%M"),
+                                   "who": who, "text": text})
+        self.chat_messages = self.chat_messages[-50:]
+        self._render_chat()
+
+    def _render_chat(self):
+        try:
+            self.chat_box.config(state="normal")
+            self.chat_box.delete("1.0", tk.END)
+            if not self.chat_messages:
+                self.chat_box.insert(tk.END,
+                    "Say hi, ask me anything, or tell me what to do — "
+                    "it shows up here. 👋\n")
+            for m in self.chat_messages[-12:]:
+                self.chat_box.insert(tk.END,
+                    f"{m['time']}  {m['who']}: {m['text']}\n")
+            self.chat_box.see(tk.END)
+            self.chat_box.config(state="disabled")
+        except Exception:
+            pass
+
+    def set_reply(self, text, state="success"):
+        """Show the assistant's reply as text on the bar itself."""
+        self.reply.config(text=text, fg=STATUS_COLOURS.get(state, self.accent))
+        self.update_idletasks()
 
     # --- history -------------------------------------------------------
     def _add_history(self, command, result):
@@ -433,25 +557,57 @@ class VoiceBar(tk.Tk):
         self.set_status("Thinking…", "thinking")
         threading.Thread(target=self._run_text, args=(text,), daemon=True).start()
 
-    def _run_text(self, text):
-        """Run one command in a worker thread. Returns the status string.
+    def _say(self, text, state="thinking"):
+        """Show a spoken-style line in the reply bubble + status."""
+        self.after(0, lambda: self.set_reply(text, state))
+        self.after(0, lambda: self.set_status(text, state))
 
-        Main path (v5): the AGENTIC loop (agent.py) — observe the page,
-        ask Groq for the next action, act, re-observe. It handles
-        browser commands with no special case per command.
-        Fallback: the old fixed parse + execute path (brain.py +
-        actions.py) when Groq is unavailable or the agent gives up.
-        UI-owned commands (timer/history) and cheap no-browser ones
-        (time/date/open_app) skip the agent and use the old path.
+    def _finish(self, text, result, used_llm, ok=True):
+        """Show the final reply in the bar + chat + history, clear entry."""
+        reply = result
+        self.after(0, lambda: self._add_chat("You", text))
+        self.after(0, lambda: self._add_chat("Voice Bar", reply))
+        self.after(0, lambda: self.set_reply(reply, "success" if ok else "error"))
+        self.after(0, lambda: self.set_status(
+            f"🎙 '{text}' → {result}{self._status_suffix(used_llm)}",
+            "success" if ok else "error"))
+        self.after(0, lambda: self._add_history(text, result))
+        self.after(0, lambda: self.entry.delete(0, tk.END))
+        return reply
+
+    def _run_text(self, text):
+        """Run one message in a worker thread. Returns the reply string.
+
+        v6 flow:
+        1. CHAT first: greetings / small talk / plain questions get a
+           conversational reply (Groq + memory, else built-in replies)
+           shown as text in the bar and in the chat area.
+        2. Otherwise say the spoken confirmation FIRST ("Playing that
+           for you…") in the bar, THEN do the action in the browser.
+        3. Main path (v5): the AGENTIC loop (agent.py). Fallback: the
+           old fixed parse + execute path when Groq is unavailable.
+           UI-owned commands (timer/history) and cheap no-browser ones
+           (time/date/open_app) skip the agent and use the old path.
         """
         try:
-            # Routing only: the local parser decides whether this is a
-            # UI-owned / no-browser command. It never drives the browser.
             routed = parse_local(text, context=self.context)
             routed_name = routed.get("action")
+
+            # --- 1. Conversational chat (v6) ---
+            if routed_name == "chat":
+                reply, used_llm = chat(text, memory=self.chat_memory)
+                self.chat_memory.add(text, reply)
+                return self._finish(text, reply, used_llm, ok=True)
+
+            # --- 2. Spoken confirmation FIRST, then the action ---
+            say = confirmation_for(routed)
+            if say:
+                self._say(say, "thinking")
+
             if routed_name in ("set_timer", "show_history", "search_history",
                                "clear_history", "tell_time", "tell_date",
-                               "open_app"):
+                               "open_app", "open_browser", "browser_fullscreen",
+                               "browser_exit_fullscreen", "new_tab"):
                 action, used_llm = routed, False
                 name = routed_name
             else:
@@ -466,34 +622,23 @@ class VoiceBar(tk.Tk):
                     if result is not None:
                         ok = not result.startswith(("Sorry", "Couldn't", "No ",
                                                     "I can't", "Tried 8 steps"))
-                        status = (f"🎙 '{text}' → {result}"
-                                  f"{self._status_suffix(True)}  •  Agent "
-                                  f"({len(steps)} step(s))")
-                        self.after(0, lambda: self._add_history(text, result))
-                        self.after(0, lambda: self.set_status(
-                            status, "success" if ok else "error"))
-                        self.after(0, lambda: self.entry.delete(0, tk.END))
-                        return status
+                        return self._finish(text, result, True, ok=ok)
                 # Fallback: old fixed parse + execute.
                 action, used_llm = parse_command(text, context=self.context)
                 name = action.get("action")
+                say = confirmation_for(action)
+                if say and say != confirmation_for(routed):
+                    self._say(say, "thinking")
             # UI-owned actions: timers, history show/search/clear.
             if name == "set_timer":
                 self.after(0, lambda: self._set_timer_ui(action))
                 result = (f"Timer set for {action.get('minutes')} minute(s)"
                           + (f" — {action.get('note')}" if action.get("note") else ""))
-                self.after(0, lambda: self._add_history(text, result))
-                self.after(0, lambda: self.set_status(
-                    f"⏰ {result}{self._status_suffix(used_llm)}", "success"))
-                self.after(0, lambda: self.entry.delete(0, tk.END))
-                return result
+                return self._finish(text, f"⏰ {result}", used_llm, ok=True)
             if name == "show_history":
                 self.after(0, lambda: self._open_panel_and_refresh())
                 result = f"Showing {len(self.history)} recent command(s) in the panel"
-                self.after(0, lambda: self._add_history(text, result))
-                self.after(0, lambda: self.set_status(result, "success"))
-                self.after(0, lambda: self.entry.delete(0, tk.END))
-                return result
+                return self._finish(text, result, used_llm, ok=True)
             if name == "search_history":
                 q = action.get("query", "")
                 self.after(0, lambda: self._search_history_ui(q))
@@ -501,14 +646,10 @@ class VoiceBar(tk.Tk):
                            if q.lower() in h["command"].lower()
                            or q.lower() in h["result"].lower()]
                 result = f"Found {len(matches)} history match(es) for '{q}'"
-                self.after(0, lambda: self._add_history(text, result))
-                self.after(0, lambda: self.set_status(result, "success"))
-                self.after(0, lambda: self.entry.delete(0, tk.END))
-                return result
+                return self._finish(text, result, used_llm, ok=True)
             if name == "clear_history":
                 self.after(0, lambda: self._clear_history_ui())
-                self.after(0, lambda: self.entry.delete(0, tk.END))
-                return "History cleared"
+                return self._finish(text, "History cleared", used_llm, ok=True)
             result, _ctx = execute(action, context=self.context)
             # Copy-link: also put it on the Tk clipboard as a backup.
             if name == "copy_link":
@@ -521,13 +662,10 @@ class VoiceBar(tk.Tk):
                 except Exception:
                     pass
             ok = not result.startswith(("Sorry", "Couldn't", "No ", "I can't"))
-            status = f"🎙 '{text}' → {result}{self._status_suffix(used_llm)}"
-            self.after(0, lambda: self._add_history(text, result))
-            self.after(0, lambda: self.set_status(status, "success" if ok else "error"))
-            self.after(0, lambda: self.entry.delete(0, tk.END))
-            return status
+            return self._finish(text, result, used_llm, ok=ok)
         except Exception as exc:  # never crash the bar on a bad command
             self.after(0, lambda: self.set_status(f"Error: {exc}", "error"))
+            self.after(0, lambda: self.set_reply(f"Oops — something went wrong: {exc}", "error"))
             return f"Error: {exc}"
 
     def _open_panel_and_refresh(self):
