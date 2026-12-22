@@ -61,6 +61,13 @@ Allowed actions (use exactly these names):
 - {"action": "next_tab"} / {"action": "prev_tab"}      — next / previous tab
 - {"action": "list_tabs"}                              — list open tabs
 - {"action": "go_forward"} / {"action": "refresh"}     — go forward / reload the current tab
+- {"action": "screenshot_page"}                       — screenshot the current page to ~/Pictures/voice-bar/
+- {"action": "read_page"}                             — read the current page title + headings (what's on screen)
+- {"action": "copy_link"}                             — copy the current page URL to the clipboard
+- {"action": "show_history"}                          — show recent commands in the history panel
+- {"action": "search_history", "query": "..."}        — search command history for ...
+- {"action": "clear_history"}                         — clear command history
+- {"action": "set_timer", "minutes": 5, "note": "..."} — in-app timer, pops up when done
 - {"action": "unknown", "text": "..."}                — anything else / unclear
 
 Examples:
@@ -87,6 +94,14 @@ Examples:
 "scroll down" -> {"action": "scroll", "direction": "down"}
 "go back" -> {"action": "go_back"}
 "type hello into the search box" -> {"action": "fill_form", "field": "search box", "value": "hello"}
+"take a screenshot" -> {"action": "screenshot_page"}
+"what's on screen" -> {"action": "read_page"}
+"copy this link" -> {"action": "copy_link"}
+"set a timer for 5 minutes" -> {"action": "set_timer", "minutes": 5, "note": ""}
+"remind me in 10 minutes to stretch" -> {"action": "set_timer", "minutes": 10, "note": "stretch"}
+"show my history" -> {"action": "show_history"}
+"search my history for youtube" -> {"action": "search_history", "query": "youtube"}
+"clear history" -> {"action": "clear_history"}
 
 Browser control acts only on the page this assistant opened itself.
 Never produce fill_form for a password, payment, card, OTP or PIN
@@ -272,6 +287,21 @@ def _validate(action):
     if name == "type_search":
         text = str(action.get("text", "")).strip()
         return {"action": "type_search", "text": text} if text else {"action": "unknown", "text": ""}
+    if name in ("screenshot_page", "read_page", "copy_link",
+                "show_history", "clear_history"):
+        return {"action": name}
+    if name == "search_history":
+        q = str(action.get("query", "")).strip()
+        return {"action": "search_history", "query": q} if q else {"action": "unknown", "text": ""}
+    if name == "set_timer":
+        try:
+            minutes = int(action.get("minutes", 0))
+        except (TypeError, ValueError):
+            minutes = 0
+        if minutes < 1 or minutes > 180:
+            return {"action": "unknown", "text": ""}
+        note = str(action.get("note", "")).strip()
+        return {"action": "set_timer", "minutes": minutes, "note": note}
     if name in ("video_pause", "video_resume", "video_fullscreen",
                 "video_skip_ad", "video_like", "video_save", "video_next",
                 "video_prev", "video_volume_up", "video_volume_down",
@@ -335,6 +365,30 @@ def parse_local(command, context=None):
         return {"action": "tell_time"}
     if re.search(r"\b(what'?s the date|what is the date|what date is it|today'?s date|tell me the date)\b", low):
         return {"action": "tell_date"}
+
+    # --- New in v4: screenshots, page reading, link, timers, history ---
+    # These must come before the generic search/open patterns below.
+    m = re.search(r"set\s+(?:a\s+)?timer\s+for\s+(\d+)\s*(?:minutes?|mins?)\b", low)
+    if m:
+        return {"action": "set_timer", "minutes": int(m.group(1)), "note": ""}
+    m = re.search(r"remind\s+me\s+in\s+(\d+)\s*(?:minutes?|mins?)\s*(?:to\s+(.+))?", low)
+    if m:
+        return {"action": "set_timer", "minutes": int(m.group(1)),
+                "note": (m.group(2) or "").strip()}
+    m = re.search(r"search\s+(?:my\s+)?history\s+for\s+(.+)", low)
+    if m:
+        return {"action": "search_history", "query": m.group(1).strip()}
+    if low.strip() in ("clear history", "clear my history", "clear the history"):
+        return {"action": "clear_history"}
+    if low.strip() in ("show history", "show my history", "open my history",
+                       "show the history", "history", "my history"):
+        return {"action": "show_history"}
+    if re.search(r"\b(take\s+a\s+)?screenshot\b", low):
+        return {"action": "screenshot_page"}
+    if re.search(r"\b((what'?s|what is) on (the )?screen|read (this|the) page|what'?s on this page|summari[sz]e (this|the) page|describe (this|the) page)\b", low):
+        return {"action": "read_page"}
+    if re.search(r"\bcopy\s+(this|the)?\s*(link|url)\b", low):
+        return {"action": "copy_link"}
 
     # "play the first one" / "play it" — reuse the last search query.
     if re.search(r"\bplay\s+(the\s+)?(first\s+one|first\s+video|it|that)\b", low):

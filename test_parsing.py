@@ -235,6 +235,50 @@ VALIDATE_CASES = [
      {"action": "unknown", "text": ""}),
 ]
 
+# New in v4: screenshot, read page, copy link, timers, history.
+NEW_CASES = [
+    ("take a screenshot", {"action": "screenshot_page"}),
+    ("screenshot", {"action": "screenshot_page"}),
+    ("take a screenshot of this page", {"action": "screenshot_page"}),
+    ("what's on screen", {"action": "read_page"}),
+    ("what is on screen", {"action": "read_page"}),
+    ("read this page", {"action": "read_page"}),
+    ("read the page", {"action": "read_page"}),
+    ("summarise this page", {"action": "read_page"}),
+    ("copy this link", {"action": "copy_link"}),
+    ("copy the link", {"action": "copy_link"}),
+    ("copy link", {"action": "copy_link"}),
+    ("copy the url", {"action": "copy_link"}),
+    ("set a timer for 5 minutes", {"action": "set_timer", "minutes": 5, "note": ""}),
+    ("set timer for 10 minutes", {"action": "set_timer", "minutes": 10, "note": ""}),
+    ("remind me in 10 minutes to stretch",
+     {"action": "set_timer", "minutes": 10, "note": "stretch"}),
+    ("remind me in 5 minutes", {"action": "set_timer", "minutes": 5, "note": ""}),
+    ("show my history", {"action": "show_history"}),
+    ("open my history", {"action": "show_history"}),
+    ("show history", {"action": "show_history"}),
+    ("search my history for youtube",
+     {"action": "search_history", "query": "youtube"}),
+    ("search history for lofi", {"action": "search_history", "query": "lofi"}),
+    ("clear history", {"action": "clear_history"}),
+    ("clear my history", {"action": "clear_history"}),
+]
+
+NEW_VALIDATE_CASES = [
+    ({"action": "screenshot_page"}, {"action": "screenshot_page"}),
+    ({"action": "read_page"}, {"action": "read_page"}),
+    ({"action": "copy_link"}, {"action": "copy_link"}),
+    ({"action": "show_history"}, {"action": "show_history"}),
+    ({"action": "clear_history"}, {"action": "clear_history"}),
+    ({"action": "search_history", "query": "youtube"},
+     {"action": "search_history", "query": "youtube"}),
+    ({"action": "search_history", "query": ""}, {"action": "unknown", "text": ""}),
+    ({"action": "set_timer", "minutes": 5, "note": "stretch"},
+     {"action": "set_timer", "minutes": 5, "note": "stretch"}),
+    ({"action": "set_timer", "minutes": 0}, {"action": "unknown", "text": ""}),
+    ({"action": "set_timer", "minutes": 200}, {"action": "unknown", "text": ""}),
+]
+
 # Context update for the new actions: a video stays a video, a search
 # result opens the result page (results list is gone).
 CONTEXT_NEW_CASES = [
@@ -271,6 +315,10 @@ def main():
         check(f"result: {command!r}", parse_local(command), expected)
     for command, expected in TAB_CASES:
         check(f"tab: {command!r}", parse_local(command), expected)
+    for command, expected in NEW_CASES:
+        check(f"new-v4: {command!r}", parse_local(command), expected)
+    for raw, expected in NEW_VALIDATE_CASES:
+        check(f"validate-new: {raw}", _validate(raw), expected)
     for action, expected_site in CONTEXT_UPDATE_CASES:
         ctx = SessionContext()
         ctx.update_from_action(action)

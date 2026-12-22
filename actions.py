@@ -29,6 +29,7 @@ import datetime
 import os
 import re
 import subprocess
+import sys
 import threading
 import urllib.parse
 import webbrowser
@@ -587,6 +588,55 @@ def _clickable_locator(page, text):
     return None
 
 
+def _copy_to_clipboard(text):
+    """Copy text to the clipboard, no new packages. Windows: clip.exe;
+    macOS: pbcopy; Linux: xclip/xsel if present. Returns True on success."""
+    try:
+        if os.name == "nt":
+            p = subprocess.run(["clip"], input=text.encode("utf-16le"),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=5)
+            return p.returncode == 0
+        if sys.platform == "darwin":
+            p = subprocess.run(["pbcopy"], input=text.encode(),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               timeout=5)
+            return p.returncode == 0
+        for cmd in ("xclip -selection clipboard", "xsel --clipboard --input"):
+            try:
+                p = subprocess.run(cmd.split(), input=text.encode(),
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=5)
+                if p.returncode == 0:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        import pyperclip  # optional, only if the user already has it
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        return False
+
+
+def _screenshot_dir():
+    """~/Pictures/voice-bar/ on Windows, ~/voice-bar-screenshots/ fallback."""
+    pictures = os.path.join(os.path.expanduser("~"), "Pictures", "voice-bar")
+    try:
+        os.makedirs(pictures, exist_ok=True)
+        return pictures
+    except Exception:
+        fallback = os.path.join(os.path.expanduser("~"), "voice-bar-screenshots")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+
+
+def _fmt_time(seconds):
+    return f"{int(seconds // 60)}:{int(seconds % 60):02d}"
+
+
 def execute(action, context=None):
     """Run one parsed action. Returns (result_text, updated_context).
 
@@ -1129,6 +1179,76 @@ def execute(action, context=None):
     if name == "open_search_result":
         page = _current_page()
         return _open_search_result(page, action, ctx)
+
+    # --- New in v4: screenshot, read page, copy link ---
+    if name == "screenshot_page":
+        page = _current_page()
+        if page is None:
+            return "Open a website first, then say 'take a screenshot'.", ctx
+        try:
+            folder = _screenshot_dir()
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = os.path.join(folder, f"voice-bar-{stamp}.png")
+            page.screenshot(path=path)
+            return f"Screenshot saved to {path}", ctx
+        except Exception as exc:
+            return f"Couldn't take a screenshot: {exc}", ctx
+
+    if name == "read_page":
+        page = _current_page()
+        if page is None:
+            return "Open a website first, then say 'what's on screen'.", ctx
+        try:
+            info = page.evaluate(
+                "() => { const hs = Array.from(document.querySelectorAll('h1, h2'))"
+                ".map(h => h.innerText.trim()).filter(Boolean).slice(0, 6);"
+                " const p = (document.querySelector('p') || {}).innerText || '';"
+                " const v = document.querySelector('video');"
+                " return {title: document.title, headings: hs, para: p.slice(0, 200),"
+                " video: v ? {paused: v.paused, time: v.currentTime, dur: v.duration} : null}; }")
+            parts = [f"On screen: {info.get('title') or page.url}"]
+            if info.get("headings"):
+                parts.append("Headings: " + " | ".join(info["headings"]))
+            if info.get("para"):
+                parts.append(info["para"])
+            if info.get("video"):
+                v = info["video"]
+                parts.append(f"Video: {'paused' if v['paused'] else 'playing'} at "
+                             f"{_fmt_time(v['time'])} / {_fmt_time(v['dur'])}")
+            return " — ".join(parts), ctx
+        except Exception as exc:
+            try:
+                return f"On screen: {page.title()} — {page.url}", ctx
+            except Exception:
+                return f"Couldn't read this page: {exc}", ctx
+
+    if name == "copy_link":
+        page = _current_page()
+        if page is None:
+            return "Open a website first, then say 'copy this link'.", ctx
+        url = page.url or ""
+        if not url:
+            return "This page has no link to copy.", ctx
+        if _copy_to_clipboard(url):
+            return f"Link copied to clipboard: {url}", ctx
+        return f"Clipboard didn't work here — the link is: {url}", ctx
+
+    # History / timer actions are handled by the UI (main.py) — the bar
+    # owns the history list and the timer popup. If execute() is called
+    # directly, give a sensible answer instead of "didn't understand".
+    if name == "show_history":
+        return "Your history is in the panel below the bar — click ▾ to open it.", ctx
+    if name == "clear_history":
+        return "History cleared from the panel (say 'clear history' in the bar to do it there).", ctx
+    if name == "search_history":
+        return (f"Searching your history for '{action.get('query', '')}' — "
+                "open the panel below the bar to see the matches."), ctx
+    if name == "set_timer":
+        minutes = action.get("minutes", 0)
+        note = action.get("note", "")
+        return (f"Timer set for {minutes} minute(s)"
+                + (f" — {note}" if note else "")
+                + ". I'll pop up when it's done."), ctx
 
     if name == "open_app":
         app = action["name"]

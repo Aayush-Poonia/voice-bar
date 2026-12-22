@@ -1,10 +1,21 @@
-# Voice Bar 🎙️
+# Voice Bar 🎙️✨
 
-A small assistant bar pinned to the top of your Windows screen. Type a command or press the mic and speak it — it does the thing. WhisperFlow-style: it can **listen in a continuous loop** and it **remembers context**, so a conversation flows instead of one command at a time.
+A futuristic assistant bar pinned to the top of your Windows screen — dark glassy, neon glow, animated mic waveform. Type a command or press the mic and speak it — it does the thing. WhisperFlow-style: it can **listen in a continuous loop** and it **remembers context**, so a conversation flows instead of one command at a time.
 
 > "open YouTube" → opens YouTube
 > "search arijit singh" → searches **on YouTube** (not Google — it remembers you're on YouTube)
 > "play the first one" → plays the first result of that search
+
+## The new UI (v4) — futuristic
+
+- **Dark glass bar, 720×64**, borderless, always on top, with a **neon gradient border** (cyan → purple by default) that pulses while listening or thinking.
+- **Slide-in on launch** — the bar glides down from the top of the screen.
+- **Animated mic waveform** — 24 equalizer bars that dance while you're speaking, pulse gently while it's thinking, and go flat when idle. Pure Tkinter canvas animation, no heavy libraries.
+- **Status text with colour states:** grey = idle, cyan = listening, purple = thinking, green = done, red = error.
+- **Expandable panel (click ▾):** shows your current context (site + tab), the last heard command, **command history (last 8, with time + result)**, a history search box, and **quick-action chips** — YouTube, Google, Pause, Play, Fullscreen, Skip Ad, Like, Save, New Tab, Close Tab, Screenshot, Copy Link — one click runs them.
+- **Settings in the panel:** Voice/Text mode toggle (Text mode disables mic + Loop), and an **accent theme picker** — Aurora (cyan/purple), Matrix (green), Ember (orange/pink). Your choice is saved in `voice_bar_config.json` next to the app (local only, never in git, never your Groq key).
+
+No new packages were needed for v4 — everything is Tkinter + the existing dependencies.
 
 ## How it works
 
@@ -75,14 +86,30 @@ launching its own.
    ```
    Or set `VOICE_BAR_LOOP=1` in `.env` to always start in loop mode.
 
-A small dark bar appears at the top-centre of the screen, always on top.
+A small dark bar appears at the top-centre of the screen, always on top — it slides in with a neon glow.
+
+## More features (v4)
+
+| Say / type | Does |
+|---|---|
+| take a screenshot | Screenshots the current browser page to `~/Pictures/voice-bar/voice-bar-YYYYMMDD-HHMMSS.png` and tells you the path |
+| what's on screen / read this page | Reads the page title + main headings (+ video state, if a video is playing) and shows a short summary |
+| copy this link / copy the link | Copies the current page URL to your clipboard (also via the bar's own clipboard as a backup) |
+| set a timer for 5 minutes | In-app timer — pops up + shows in the status bar when done |
+| remind me in 10 minutes to stretch | Timer with a note — pops up "Time's up: stretch" |
+| show my history / open my history | Opens the panel with your recent commands |
+| search my history for youtube | Filters the history panel to matching commands |
+| clear history | Clears the history list |
+
+Quick chips in the panel do the same things in one click: Pause, Play, Fullscreen, Skip Ad, Like, Save, New Tab, Close Tab, Screenshot, Copy Link, YouTube, Google.
 
 ## Using it
 
 - **Text mode:** click the bar, type a command, press Enter or **Go ▶**
 - **Voice mode (one command):** click **🎤 Mic**, speak, wait a second — it fills in what you said and runs it
 - **Loop mode (continuous listening):** click **🔁 Loop** — it keeps listening, transcribing and running commands one after another until you click **■ Stop** or say *"stop listening"*. Silence is fine: it just keeps listening. Typing still works while the loop runs, and typed and spoken commands share the same context.
-- The status line shows what it heard, what it did, and where you are — e.g. `🎙 'search arijit singh' → Searching YouTube for 'arijit singh' • on YouTube • Groq`
+- **Panel (▾):** click ▾ to expand — context, last heard command, history (last 8), history search, quick-action chips, Voice/Text mode and accent themes.
+- The status line shows what it heard, what it did, and where you are — e.g. `🎙 'search arijit singh' → Searching YouTube for 'arijit singh' • on YouTube • Groq` — in colour: cyan while listening, purple while thinking, green on success, red on error.
 - Close it with the **✕** button
 
 ## Context — how it remembers
@@ -146,6 +173,9 @@ click submit
 | pause / play / fullscreen / skip ad / like / save | YouTube player controls (see below) |
 | new tab / close tab / switch to tab 2 / list tabs | Tab management (see below) |
 | type *hello* in the search box / search *X* in the search box | Types into the search box and checks it (see below) |
+| take a screenshot / what's on screen / copy this link | Page tools (see "More features (v4)") |
+| set a timer for 5 minutes / remind me in 10 minutes to … | In-app timer with popup |
+| show my history / search my history for *X* / clear history | History panel (click ▾) |
 
 ## YouTube player controls
 
@@ -218,7 +248,7 @@ in the box. It now:
 
 ## Testing on this machine
 
-On the Linux VM used to build this, the parser tests pass (`python test_parsing.py`, 140/140 — plain commands, context cases, player controls, search-result opening, tab commands, browser-control commands, context updates, and validator cases).
+On the Linux VM used to build this, the parser tests pass (`python test_parsing.py`, 173/173 — plain commands, context cases, player controls, search-result opening, tab commands, browser-control commands, context updates, validator cases, and the new v4 commands: screenshot, read page, copy link, timers, history).
 
 The browser was also tested end-to-end with Playwright under Xvfb
 against local pages that mimic YouTube/Google (search box, results
@@ -259,10 +289,11 @@ It downloads the tiny Whisper model on first use and runs on CPU. If faster-whis
 
 | File | What it is |
 |---|---|
-| `main.py` | The Tkinter top bar UI (always on top, text + mic + Loop mode) |
+| `main.py` | The futuristic Tkinter UI — glass bar, neon glow, animated waveform, slide-in, expandable panel (history, chips, themes), Loop mode, timers |
 | `brain.py` | Groq LLM parser + local fallback parser + SessionContext |
 | `voice.py` | Microphone listening (ContinuousListener for the loop, one-shot `listen()`) |
-| `actions.py` | CDP browser (real Chrome) + tabs + player controls + form filling/clicking + safe app opening |
+| `actions.py` | CDP browser (real Chrome) + tabs + player controls + form filling/clicking + safe app opening + screenshot / read page / copy link |
+| `voice_bar_config.json` | Local UI settings (accent theme, voice mode) — created on first run, git-ignored, not your Groq key |
 | `requirements.txt` | Python dependencies (faster-whisper listed as optional only) |
 | `.env.example` | Template for your Groq key (copy to `.env`) |
 | `test_parsing.py` | Tests for the command parser, context, player controls, tabs, and browser commands (no key needed) |

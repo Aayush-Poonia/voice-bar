@@ -1,30 +1,29 @@
-"""Voice Bar — a small assistant bar pinned to the top of your Windows screen.
+"""Voice Bar — futuristic assistant bar (v4).
 
-WhisperFlow-style: it can listen in a continuous loop — listen,
-transcribe, do the thing, listen again — and it remembers context,
-so "open youtube" then "search arijit singh" searches ON YouTube.
+A dark glassy bar pinned to the top of your Windows screen, with a
+neon accent glow, animated mic waveform, slide-in on launch, and an
+expandable panel (history, context, quick-action chips, accent themes).
 
-Examples:
-    "open YouTube and search lofi music"
-    "play Arijit Singh songs on YouTube"
-    "open calculator"  /  "what time is it"
-    "fill name with Aayush"  /  "click login"  /  "press enter"
-    "scroll down"  /  "go back"
+WhisperFlow-style: continuous Loop listening + session context, so
+"open youtube" then "search arijit singh" searches ON YouTube.
+Browser: your REAL Chrome via CDP (port 9222) — like Muse's browser.
 
-Setup (Windows):
-    pip install -r requirements.txt
-    playwright install chromium
-    copy .env.example to .env and put your free Groq API key in it
     python main.py            # normal mode
     python main.py --loop     # start straight into continuous listening
 
+Settings (accent, loop default) live in voice_bar_config.json next
+to this file — a small local config, never .env, never in git.
 The Groq key is optional: without it the bar still works for common
 commands using its built-in local parser.
 """
 
+import json
+import math
 import os
+import random
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox
 
@@ -35,26 +34,70 @@ try:
 except ImportError:
     pass  # dotenv not installed yet; env vars still work if set directly
 
-from actions import execute, tab_status
+from actions import _current_page, execute, tab_status
 from brain import SessionContext, parse_command
 
 # Saying any of these while the loop is running stops the loop.
 STOP_PHRASES = ("stop listening", "stop loop", "stop voice bar", "quit listening")
 
+# Accent themes: (name, primary, secondary, glow). All neon-on-dark.
+THEMES = {
+    "aurora": ("#22d3ee", "#a855f7", "#7c3aed"),   # cyan + purple (default)
+    "matrix": ("#22c55e", "#a3e635", "#16a34a"),   # green
+    "ember": ("#fb923c", "#f43f5e", "#ea580c"),    # orange + pink
+}
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "voice_bar_config.json")
+
+BG = "#0b0f1e"        # deep space navy
+PANEL_BG = "#121829"  # glassy panel
+FIELD_BG = "#1a2340"
+TEXT = "#e8ecf8"
+MUTED = "#8b93b0"
+
+STATUS_COLOURS = {
+    "idle": MUTED,
+    "listening": "#22d3ee",
+    "thinking": "#a855f7",
+    "success": "#22c55e",
+    "error": "#ef4444",
+}
+
+
+def _load_config():
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        if isinstance(cfg, dict):
+            return cfg
+    except Exception:
+        pass
+    return {}
+
+
+def _save_config(cfg):
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, indent=2)
+    except Exception:
+        pass
+
 
 class VoiceBar(tk.Tk):
     def __init__(self, start_loop=False):
         super().__init__()
-        self.title("Voice Bar")
-        self.configure(bg="#1e1e2e")
+        self.cfg = _load_config()
+        self.theme_name = self.cfg.get("accent", "aurora")
+        if self.theme_name not in THEMES:
+            self.theme_name = "aurora"
+        self.accent, self.accent2, self.glow = THEMES[self.theme_name]
+        self.voice_mode = self.cfg.get("voice_mode", True)  # False = typing only
 
-        # Small bar, centred at the top of the screen, always on top.
-        screen_w = self.winfo_screenwidth()
-        width, height = 760, 64
-        self.geometry(f"{width}x{height}+{(screen_w - width) // 2}+8")
+        self.title("Voice Bar")
+        self.configure(bg=BG)
+        self.overrideredirect(True)  # borderless = futuristic glass bar
         self.attributes("-topmost", True)
         self.resizable(False, False)
-        self.overrideredirect(False)
 
         # One session context for the whole run — typing and voice
         # share it, so "open youtube" (typed) + "search X" (spoken)
@@ -63,56 +106,311 @@ class VoiceBar(tk.Tk):
         self.loop_running = False
         self._loop_stop = threading.Event()
         self._loop_thread = None
+        self.history = []          # {"time", "command", "result"}
+        self._history_filter = ""
+        self._panel_open = False
+        self._anim_phase = 0
+        self._state = "idle"       # idle | listening | thinking | success | error
+        self._timers = []
+
+        screen_w = self.winfo_screenwidth()
+        self._bar_w, self._bar_h = 720, 64
+        self._x = (screen_w - self._bar_w) // 2
+        # Slide-in on launch: start above the screen, glide down.
+        self.geometry(f"{self._bar_w}x{self._bar_h}+{self._x}+-90")
+        self._slide_y = -90
+        self.after(15, self._slide_in)
 
         self._build_ui()
         self.entry.focus_set()
         self.bind("<Return>", lambda _e: self.run_command())
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(80, self._anim_tick)  # waveform + glow animation loop
 
-        if start_loop or os.environ.get("VOICE_BAR_LOOP", "") == "1":
-            self.after(500, self.start_loop)
+        if start_loop or self.cfg.get("loop_default", False) \
+                or os.environ.get("VOICE_BAR_LOOP", "") == "1":
+            self.after(600, self.start_loop)
 
+    # --- theming / animation -------------------------------------------
+    def apply_theme(self, name):
+        if name not in THEMES:
+            return
+        self.theme_name = name
+        self.accent, self.accent2, self.glow = THEMES[name]
+        self.cfg["accent"] = name
+        _save_config(self.cfg)
+        self._glow_frame.config(bg=self.accent)
+        self.mic_btn.config(bg=self.accent, fg="#0b0f1e")
+        self.loop_btn.config(bg=self.accent2 if self.loop_running else self.accent)
+        self.go_btn.config(bg=self.glow)
+        self._refresh_panel_colours()
+        self.set_status(f"Theme: {name} — looking good ✨", "success")
+
+    def _slide_in(self):
+        """Glide the bar down from above the screen on launch."""
+        if self._slide_y < 8:
+            self._slide_y += 9
+            self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+{self._slide_y}")
+            self.after(15, self._slide_in)
+        else:
+            self.geometry(f"{self._bar_w}x{self._current_height()}+{self._x}+8")
+
+    def _current_height(self):
+        return self._bar_h + (280 if self._panel_open else 0)
+
+    def _anim_tick(self):
+        """Lightweight canvas animation: mic waveform + pulsing glow.
+        Runs on after(), no new dependencies, ~12 fps."""
+        self._anim_phase += 1
+        phase = self._anim_phase
+        # Waveform bars: lively while listening, gentle pulse while
+        # thinking, flat line when idle.
+        self.wave.delete("all")
+        n = 24
+        for i in range(n):
+            if self._state == "listening":
+                h = 4 + abs(math.sin(phase * 0.35 + i * 0.7)) * 20 \
+                    + random.random() * 6
+            elif self._state == "thinking":
+                h = 6 + abs(math.sin(phase * 0.2 + i * 0.4)) * 10
+            elif self._state == "success":
+                h = 8 + abs(math.sin(i * 0.9)) * 6
+            else:
+                h = 3
+            x0 = 4 + i * 5
+            colour = self.accent if i % 2 == 0 else self.accent2
+            self.wave.create_rectangle(x0, 14 - h / 2, x0 + 3, 14 + h / 2,
+                                       fill=colour, outline="")
+        # Pulsing glow border while listening / thinking.
+        if self._state in ("listening", "thinking"):
+            pulse = 0.55 + 0.45 * math.sin(phase * 0.25)
+            self._glow_frame.config(
+                bg=self.accent if self._state == "listening" else self.accent2)
+            self._glow_frame.config(highlightthickness=0)
+        self.after(80, self._anim_tick)
+
+    # --- UI ------------------------------------------------------------
     def _build_ui(self):
-        pad = {"padx": 4, "pady": 12}
-        tk.Label(self, text="🎙️", bg="#1e1e2e", fg="white",
-                 font=("Segoe UI", 14)).pack(side="left", **pad)
+        # Outer glow frame (the neon border) + inner glass frame.
+        self._glow_frame = tk.Frame(self, bg=self.accent, bd=0)
+        self._glow_frame.pack(fill="both", expand=True, padx=0, pady=0)
+        self._inner = tk.Frame(self._glow_frame, bg=BG, bd=0)
+        self._inner.pack(fill="both", expand=True, padx=2, pady=2)
 
-        self.entry = tk.Entry(self, font=("Segoe UI", 12), bg="#2d2d44",
-                              fg="white", insertbackground="white",
-                              relief="flat")
-        self.entry.pack(side="left", fill="x", expand=True, **pad)
+        bar = tk.Frame(self._inner, bg=BG)
+        bar.pack(fill="x", padx=6, pady=4)
+
+        # Animated orb / logo.
+        self.orb = tk.Canvas(bar, width=34, height=34, bg=BG,
+                             highlightthickness=0)
+        self.orb.pack(side="left", padx=(2, 6))
+        self.orb.create_oval(4, 4, 30, 30, fill=self.accent, outline=self.accent2, width=2)
+        self.orb.create_text(17, 18, text="✦", fill="#0b0f1e",
+                             font=("Segoe UI", 13, "bold"))
+
+        # Mic waveform (animated) — sits next to the entry.
+        self.wave = tk.Canvas(bar, width=124, height=28, bg=BG,
+                              highlightthickness=0)
+        self.wave.pack(side="left", padx=2)
+
+        self.entry = tk.Entry(bar, font=("Segoe UI", 12), bg=FIELD_BG,
+                              fg=TEXT, insertbackground=self.accent,
+                              relief="flat", bd=0)
+        self.entry.pack(side="left", fill="x", expand=True, padx=4, ipady=7)
         self.entry.insert(0, "Type or speak a command…")
         self.entry.bind("<FocusIn>", self._clear_placeholder)
 
-        self.mic_btn = tk.Button(self, text="🎤 Mic", command=self.listen_once,
-                                 bg="#7c3aed", fg="white", font=("Segoe UI", 10, "bold"),
-                                 relief="flat", padx=10)
-        self.mic_btn.pack(side="left", **pad)
+        self.mic_btn = tk.Button(bar, text="🎤", command=self.listen_once,
+                                 bg=self.accent, fg="#0b0f1e",
+                                 font=("Segoe UI", 11, "bold"),
+                                 relief="flat", padx=9, bd=0,
+                                 activebackground=self.accent2)
+        self.mic_btn.pack(side="left", padx=2)
 
-        self.loop_btn = tk.Button(self, text="🔁 Loop", command=self.toggle_loop,
-                                  bg="#0ea5e9", fg="white", font=("Segoe UI", 10, "bold"),
-                                  relief="flat", padx=10)
-        self.loop_btn.pack(side="left", **pad)
+        self.loop_btn = tk.Button(bar, text="🔁 Loop", command=self.toggle_loop,
+                                  bg="#1a2340", fg=TEXT,
+                                  font=("Segoe UI", 10, "bold"),
+                                  relief="flat", padx=8, bd=0)
+        self.loop_btn.pack(side="left", padx=2)
 
-        self.go_btn = tk.Button(self, text="Go ▶", command=self.run_command,
-                                bg="#22c55e", fg="white", font=("Segoe UI", 10, "bold"),
-                                relief="flat", padx=10)
-        self.go_btn.pack(side="left", **pad)
+        self.go_btn = tk.Button(bar, text="Go ▶", command=self.run_command,
+                                bg=self.glow, fg="white",
+                                font=("Segoe UI", 10, "bold"),
+                                relief="flat", padx=10, bd=0)
+        self.go_btn.pack(side="left", padx=2)
 
-        tk.Button(self, text="✕", command=self._on_close, bg="#1e1e2e",
-                  fg="#9ca3af", font=("Segoe UI", 10), relief="flat").pack(side="left", **pad)
+        self.panel_btn = tk.Button(bar, text="▾", command=self.toggle_panel,
+                                   bg=BG, fg=MUTED, font=("Segoe UI", 11),
+                                   relief="flat", padx=6, bd=0)
+        self.panel_btn.pack(side="left", padx=2)
 
-        self.status = tk.Label(self, text="", bg="#1e1e2e", fg="#9ca3af",
-                               font=("Segoe UI", 9))
-        self.status.pack(side="bottom", fill="x")
+        tk.Button(bar, text="✕", command=self._on_close, bg=BG, fg=MUTED,
+                  font=("Segoe UI", 11), relief="flat", bd=0).pack(side="left", padx=2)
 
+        self.status = tk.Label(self._inner, text="Ready — type, or click 🎤 / 🔁 Loop",
+                               bg=BG, fg=MUTED, font=("Segoe UI", 9),
+                               anchor="w")
+        self.status.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
+
+        # --- Expandable panel (hidden until ▾) ---
+        self.panel = tk.Frame(self._inner, bg=PANEL_BG)
+        self._build_panel()
+
+    def _build_panel(self):
+        # Context + last heard.
+        self.ctx_label = tk.Label(self.panel, text="Context: —", bg=PANEL_BG,
+                                  fg=self.accent, font=("Segoe UI", 10, "bold"),
+                                  anchor="w")
+        self.ctx_label.pack(fill="x", padx=10, pady=(6, 0))
+        self.last_label = tk.Label(self.panel, text="Last heard: —", bg=PANEL_BG,
+                                   fg=TEXT, font=("Segoe UI", 9), anchor="w")
+        self.last_label.pack(fill="x", padx=10)
+
+        # Quick-action chips.
+        chips = tk.Frame(self.panel, bg=PANEL_BG)
+        chips.pack(fill="x", padx=10, pady=6)
+        for label, cmd in (
+            ("▶ YouTube", "open youtube"),
+            ("🔍 Google", "open google"),
+            ("⏸ Pause", "pause"),
+            ("▶ Play", "play"),
+            ("⛶ Fullscreen", "fullscreen"),
+            ("⏭ Skip Ad", "skip ad"),
+            ("👍 Like", "like"),
+            ("💾 Save", "save this video"),
+            ("＋ New Tab", "new tab"),
+            ("✕ Close Tab", "close tab"),
+            ("📸 Screenshot", "take a screenshot"),
+            ("🔗 Copy Link", "copy this link"),
+        ):
+            tk.Button(chips, text=label, command=lambda c=cmd: self._quick(c),
+                      bg=FIELD_BG, fg=TEXT, font=("Segoe UI", 9),
+                      relief="flat", padx=7, pady=3, bd=0).pack(side="left", padx=2, pady=2)
+
+        # History: search + list + clear.
+        hist_bar = tk.Frame(self.panel, bg=PANEL_BG)
+        hist_bar.pack(fill="x", padx=10, pady=(2, 0))
+        tk.Label(hist_bar, text="History", bg=PANEL_BG, fg=TEXT,
+                 font=("Segoe UI", 10, "bold")).pack(side="left")
+        self.hist_search = tk.Entry(hist_bar, font=("Segoe UI", 9),
+                                    bg=FIELD_BG, fg=TEXT, relief="flat", bd=0,
+                                    insertbackground=self.accent)
+        self.hist_search.pack(side="left", fill="x", expand=True, padx=6)
+        self.hist_search.insert(0, "Search history…")
+        self.hist_search.bind("<FocusIn>", lambda e: self._clear_hist_placeholder())
+        self.hist_search.bind("<KeyRelease>", lambda e: self._refresh_history())
+        tk.Button(hist_bar, text="Clear", command=self._clear_history_ui,
+                  bg=FIELD_BG, fg=MUTED, font=("Segoe UI", 9),
+                  relief="flat", padx=7, bd=0).pack(side="left")
+
+        self.hist_list = tk.Listbox(self.panel, bg=FIELD_BG, fg=TEXT,
+                                    font=("Segoe UI", 9), relief="flat", bd=0,
+                                    height=6, selectbackground=self.accent)
+        self.hist_list.pack(fill="both", expand=True, padx=10, pady=4)
+
+        # Settings row: voice/text mode + accent picker.
+        settings = tk.Frame(self.panel, bg=PANEL_BG)
+        settings.pack(fill="x", padx=10, pady=(0, 8))
+        self.mode_btn = tk.Button(settings, text="Mode: 🎤 Voice",
+                                  command=self.toggle_mode,
+                                  bg=FIELD_BG, fg=TEXT, font=("Segoe UI", 9),
+                                  relief="flat", padx=7, bd=0)
+        self.mode_btn.pack(side="left", padx=2)
+        tk.Label(settings, text="Accent:", bg=PANEL_BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(10, 2))
+        for name, (c1, _c2, _g) in THEMES.items():
+            tk.Button(settings, text="●", fg=c1, bg=PANEL_BG,
+                      font=("Segoe UI", 12), relief="flat", bd=0,
+                      command=lambda n=name: self.apply_theme(n)).pack(side="left")
+        tk.Label(settings, text="Drag the bar to move it  •  Loop = always listening",
+                 bg=PANEL_BG, fg=MUTED, font=("Segoe UI", 8)).pack(side="right")
+        self._refresh_panel_colours()
+        self._refresh_history()
+
+    def _refresh_panel_colours(self):
+        # Keep the panel readable after a theme change.
+        try:
+            self.ctx_label.config(fg=self.accent)
+        except Exception:
+            pass
+
+    def _clear_hist_placeholder(self):
+        if self.hist_search.get() == "Search history…":
+            self.hist_search.delete(0, tk.END)
+
+    def toggle_panel(self):
+        self._panel_open = not self._panel_open
+        self.panel_btn.config(text="▴" if self._panel_open else "▾")
+        if self._panel_open:
+            self.panel.pack(fill="both", expand=True, padx=2, pady=(0, 2))
+            self._refresh_history()
+        else:
+            self.panel.pack_forget()
+        h = self._current_height()
+        self.geometry(f"{self._bar_w}x{h}+{self._x}+8")
+
+    def toggle_mode(self):
+        self.voice_mode = not self.voice_mode
+        self.cfg["voice_mode"] = self.voice_mode
+        _save_config(self.cfg)
+        self.mode_btn.config(text="Mode: 🎤 Voice" if self.voice_mode else "Mode: ⌨️ Text")
+        self.mic_btn.config(state="normal" if self.voice_mode else "disabled")
+        self.loop_btn.config(state="normal" if self.voice_mode else "disabled")
+        if not self.voice_mode and self.loop_running:
+            self.stop_loop()
+        self.set_status("Voice mode on — mic + Loop work" if self.voice_mode
+                        else "Text mode — type your commands", "idle")
+
+    def _quick(self, command):
+        """Run a quick-action chip command."""
+        self.entry.delete(0, tk.END)
+        self.entry.insert(0, command)
+        self.run_command()
+
+    # --- history -------------------------------------------------------
+    def _add_history(self, command, result):
+        self.history.append({"time": time.strftime("%H:%M"), "command": command,
+                             "result": result})
+        self.history = self.history[-50:]
+        self.last_label.config(text=f"Last heard: {command}")
+        self._refresh_history()
+
+    def _refresh_history(self):
+        try:
+            filt = self.hist_search.get().strip().lower()
+        except Exception:
+            filt = ""
+        if filt in ("", "search history…"):
+            filt = ""
+        self.hist_list.delete(0, tk.END)
+        shown = [h for h in self.history
+                 if not filt or filt in h["command"].lower()
+                 or filt in h["result"].lower()]
+        for h in shown[-8:]:
+            self.hist_list.insert(tk.END,
+                                  f"{h['time']}  {h['command']}  →  {h['result'][:70]}")
+        if not shown:
+            self.hist_list.insert(tk.END, "No history yet — try a command.")
+
+    def _clear_history_ui(self):
+        self.history.clear()
+        self._refresh_history()
+        self.set_status("History cleared", "success")
+
+    # --- status --------------------------------------------------------
     def _clear_placeholder(self, _event=None):
         if self.entry.get() == "Type or speak a command…":
             self.entry.delete(0, tk.END)
 
-    def set_status(self, text):
-        self.status.config(text=text)
+    def set_status(self, text, state="idle"):
+        self._state = state
+        self.status.config(text=text, fg=STATUS_COLOURS.get(state, MUTED))
         self.update_idletasks()
+        where = self.context.describe()
+        tab = tab_status()
+        bits = [b for b in (where, tab) if b]
+        self.ctx_label.config(
+            text="Context: " + (" • ".join(bits) if bits else "— (no site open yet)"))
 
     def _status_suffix(self, used_llm):
         parts = []
@@ -132,27 +430,99 @@ class VoiceBar(tk.Tk):
         text = self.entry.get().strip()
         if not text or text == "Type or speak a command…":
             return
-        self.set_status("Thinking…")
+        self.set_status("Thinking…", "thinking")
         threading.Thread(target=self._run_text, args=(text,), daemon=True).start()
 
     def _run_text(self, text):
         """Run one command in a worker thread. Returns the status string."""
         try:
             action, used_llm = parse_command(text, context=self.context)
+            name = action.get("action")
+            # UI-owned actions: timers, history show/search/clear.
+            if name == "set_timer":
+                self.after(0, lambda: self._set_timer_ui(action))
+                result = (f"Timer set for {action.get('minutes')} minute(s)"
+                          + (f" — {action.get('note')}" if action.get("note") else ""))
+                self.after(0, lambda: self._add_history(text, result))
+                self.after(0, lambda: self.set_status(
+                    f"⏰ {result}{self._status_suffix(used_llm)}", "success"))
+                self.after(0, lambda: self.entry.delete(0, tk.END))
+                return result
+            if name == "show_history":
+                self.after(0, lambda: self._open_panel_and_refresh())
+                result = f"Showing {len(self.history)} recent command(s) in the panel"
+                self.after(0, lambda: self._add_history(text, result))
+                self.after(0, lambda: self.set_status(result, "success"))
+                self.after(0, lambda: self.entry.delete(0, tk.END))
+                return result
+            if name == "search_history":
+                q = action.get("query", "")
+                self.after(0, lambda: self._search_history_ui(q))
+                matches = [h for h in self.history
+                           if q.lower() in h["command"].lower()
+                           or q.lower() in h["result"].lower()]
+                result = f"Found {len(matches)} history match(es) for '{q}'"
+                self.after(0, lambda: self._add_history(text, result))
+                self.after(0, lambda: self.set_status(result, "success"))
+                self.after(0, lambda: self.entry.delete(0, tk.END))
+                return result
+            if name == "clear_history":
+                self.after(0, lambda: self._clear_history_ui())
+                self.after(0, lambda: self.entry.delete(0, tk.END))
+                return "History cleared"
             result, _ctx = execute(action, context=self.context)
+            # Copy-link: also put it on the Tk clipboard as a backup.
+            if name == "copy_link":
+                try:
+                    page = _current_page()
+                    url = page.url if page else ""
+                    if url:
+                        self.after(0, lambda u=url: (
+                            self.clipboard_clear(), self.clipboard_append(u)))
+                except Exception:
+                    pass
+            ok = not result.startswith(("Sorry", "Couldn't", "No ", "I can't"))
             status = f"🎙 '{text}' → {result}{self._status_suffix(used_llm)}"
-            self.after(0, lambda: self.set_status(status))
+            self.after(0, lambda: self._add_history(text, result))
+            self.after(0, lambda: self.set_status(status, "success" if ok else "error"))
             self.after(0, lambda: self.entry.delete(0, tk.END))
             return status
         except Exception as exc:  # never crash the bar on a bad command
-            self.after(0, lambda: self.set_status(f"Error: {exc}"))
+            self.after(0, lambda: self.set_status(f"Error: {exc}", "error"))
             return f"Error: {exc}"
+
+    def _open_panel_and_refresh(self):
+        if not self._panel_open:
+            self.toggle_panel()
+        self._refresh_history()
+
+    def _search_history_ui(self, query):
+        self._open_panel_and_refresh()
+        self.hist_search.delete(0, tk.END)
+        self.hist_search.insert(0, query)
+        self._refresh_history()
+
+    def _set_timer_ui(self, action):
+        minutes = int(action.get("minutes", 5))
+        note = (action.get("note") or "").strip()
+        label = note or f"{minutes} minute timer"
+        tid = self.after(minutes * 60000,
+                         lambda: self._timer_done(label))
+        self._timers.append(tid)
+        self.set_status(f"⏰ Timer set: {label} — {minutes} min", "success")
+
+    def _timer_done(self, label):
+        self.set_status(f"⏰ Time's up: {label}!", "success")
+        messagebox.showinfo("Voice Bar — Timer", f"Time's up: {label}")
 
     # --- one-shot mic (single click) ---
     def listen_once(self):
+        if not self.voice_mode:
+            self.set_status("Text mode is on — switch to Voice mode to use the mic", "error")
+            return
         if self.loop_running:
             return  # the loop is already listening
-        self.set_status("Listening… speak now")
+        self.set_status("Listening… speak now", "listening")
         threading.Thread(target=self._do_listen_once, daemon=True).start()
 
     def _do_listen_once(self):
@@ -165,13 +535,13 @@ class VoiceBar(tk.Tk):
                 self.after(0, lambda: self.entry.insert(0, text))
                 self.after(0, self.run_command)
             else:
-                self.after(0, lambda: self.set_status("Didn't catch that — try typing"))
+                self.after(0, lambda: self.set_status("Didn't catch that — try typing", "error"))
         except RuntimeError as exc:
             self.after(0, lambda: messagebox.showwarning(
                 "Microphone", str(exc) + "\n\nYou can still type commands."))
-            self.after(0, lambda: self.set_status("Mic unavailable — type instead"))
+            self.after(0, lambda: self.set_status("Mic unavailable — type instead", "error"))
         except Exception as exc:
-            self.after(0, lambda: self.set_status(f"Mic error: {exc}"))
+            self.after(0, lambda: self.set_status(f"Mic error: {exc}", "error"))
 
     # --- continuous listening loop (WhisperFlow-style) ---
     def toggle_loop(self):
@@ -183,18 +553,22 @@ class VoiceBar(tk.Tk):
     def start_loop(self):
         if self.loop_running:
             return
+        if not self.voice_mode:
+            self.set_status("Text mode is on — switch to Voice mode for Loop", "error")
+            return
         self.loop_running = True
         self._loop_stop.clear()
         self.loop_btn.config(text="■ Stop", bg="#ef4444")
-        self.set_status("🎙 Listening… (Loop on — just speak, say 'stop listening' to end)")
+        self.set_status("🎙 Listening… (Loop on — just speak, say 'stop listening' to end)",
+                        "listening")
         self._loop_thread = threading.Thread(target=self._loop_worker, daemon=True)
         self._loop_thread.start()
 
     def stop_loop(self):
         self._loop_stop.set()
         self.loop_running = False
-        self.loop_btn.config(text="🔁 Loop", bg="#0ea5e9")
-        self.set_status("Loop stopped — type or click Mic for one command")
+        self.loop_btn.config(text="🔁 Loop", bg="#1a2340")
+        self.set_status("Loop stopped — type or click Mic for one command", "idle")
 
     def _loop_worker(self):
         """listen -> transcribe -> run -> listen again, until stopped."""
@@ -212,7 +586,8 @@ class VoiceBar(tk.Tk):
             while not self._loop_stop.is_set():
                 self.after(0, lambda: self.set_status(
                     "🎙 Listening… (Loop on — say 'stop listening' to end)"
-                    + (f"  •  {self.context.describe()}" if self.context.describe() else "")))
+                    + (f"  •  {self.context.describe()}" if self.context.describe() else ""),
+                    "listening"))
                 text = listener.listen_once()
                 if self._loop_stop.is_set():
                     break
@@ -227,7 +602,7 @@ class VoiceBar(tk.Tk):
                 # Run it here in the loop thread, then loop again.
                 self._run_text(heard)
         except Exception as exc:
-            self.after(0, lambda: self.set_status(f"Loop error: {exc}"))
+            self.after(0, lambda: self.set_status(f"Loop error: {exc}", "error"))
             self.after(0, self.stop_loop)
         finally:
             listener.close()
@@ -235,6 +610,11 @@ class VoiceBar(tk.Tk):
     def _on_close(self):
         self._loop_stop.set()
         self.loop_running = False
+        for tid in self._timers:
+            try:
+                self.after_cancel(tid)
+            except Exception:
+                pass
         self.destroy()
 
 
