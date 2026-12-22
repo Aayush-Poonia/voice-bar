@@ -492,74 +492,200 @@ def _set_video(page, js):
     return _video_state(page)
 
 
-def _open_search_result(page, action, ctx):
-    """Click a result on the current Google / YouTube results page."""
-    if page is None:
-        return "No browser open yet — search for something first.", ctx
-    url = page.url or ""
-    index = action.get("index")
-    text = (action.get("text") or "").strip().lower()
-    # Collect (title, locator) for the results on this page. Try BOTH
-    # selector sets whatever the URL is — the old code only tried the
-    # YouTube selectors when the URL contained youtube.com/results,
-    # so it found nothing anywhere else.
-    results = []
-    try:
-        for selector, title_fn in (
-            ("ytd-video-renderer a#video-title",
-             lambda el: el.inner_text(timeout=1000).strip()),
-            ("a#video-title",
-             lambda el: el.inner_text(timeout=1000).strip()),
-            ("a:has(h3)",
-             lambda el: el.locator("h3").first.inner_text(timeout=1000).strip()),
-        ):
+def _resolve_result_href(href, page_url=""):
+    """Turn a result link's href into a real URL.
+
+    Google wraps results as /url?q=<real url>&sa=... — the q param
+    is the destination. YouTube watch links are relative (/watch?v=).
+    """
+    if not href:
+        return None
+    if href.startswith("/url?"):
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+        for key in ("q", "url"):
+            if qs.get(key):
+                return qs[key][0]
+        return "https://www.google.com" + href
+    if href.startswith("http://") or href.startswith("https://"):
+        return href
+    if href.startswith("/watch") or href.startswith("/"):
+        base = "https://www.youtube.com" if "youtube" in (page_url or "") else "https://www.google.com"
+        return base + href
+    return href
+
+
+def _collect_search_results(page):
+    """(title, element, href) for the results on the current page.
+
+    Role/text first, like Muse's browser: Google results are links
+    whose accessible name is the <h3> title, so a:has(h3) is the
+    Google set; YouTube results are ytd-video-renderer links.
+    Returns [] when no results are visible.
+    """
+    results, seen = [], set()
+    for selector, title_fn in (
+        ("a:has(h3)",
+         lambda el: el.locator("h3").first.inner_text(timeout=1000).strip()),
+        ("ytd-video-renderer a#video-title",
+         lambda el: el.inner_text(timeout=1000).strip()),
+        ("a#video-title",
+         lambda el: el.inner_text(timeout=1000).strip()),
+    ):
+        try:
             loc = page.locator(selector)
-            n = loc.count()
-            if n:
-                for i in range(min(n, 10)):
-                    el = loc.nth(i)
-                    try:
-                        title = title_fn(el)
-                    except Exception:
-                        title = ""
-                    if title:
-                        results.append((title, el))
-                break
+            if not loc.count():
+                continue
+            visible = False
+            for i in range(min(loc.count(), 10)):
+                try:
+                    if loc.nth(i).is_visible(timeout=500):
+                        visible = True
+                        break
+                except Exception:
+                    continue
+            if not visible:
+                continue
+            for i in range(min(loc.count(), 10)):
+                el = loc.nth(i)
+                try:
+                    href = el.get_attribute("href") or ""
+                except Exception:
+                    href = ""
+                if href in seen:
+                    continue
+                seen.add(href)
+                try:
+                    title = title_fn(el)
+                except Exception:
+                    title = ""
+                if title:
+                    results.append((title, el, href))
+            if results:
+                return results
+        except Exception:
+            continue
+    return results
+
+
+def _click_and_verify(page, el, before_url):
+    """Click an element and verify something happened.
+
+    Scroll into view, click, wait, check the URL changed or the
+    element went away (dialog opened / page changed). If the plain
+    click did not do anything, retry with a JS click. Returns
+    (clicked: bool, error: str).
+    """
+    try:
+        el.scroll_into_view_if_needed(timeout=5000)
+    except Exception:
+        pass
+    try:
+        el.wait_for(state="visible", timeout=5000)
     except Exception as exc:
-        return f"Couldn't read the results on this page: {exc}", ctx
-    if not results:
-        return "No search results on this page — search for something first.", ctx
-    chosen = None
-    if text:
-        for title, el in results:
-            if text in title.lower() or text in (el.get_attribute("href") or "").lower():
-                chosen = (title, el)
-                break
-        if chosen is None:
-            shown = ", ".join(t for t, _ in results[:5] if t)
-            return (f"No result matching '{text}' on screen. "
-                    f"Results here: {shown or 'none'}. Try 'open the first result'."), ctx
-    else:
-        idx = int(index or 1)
-        if idx < 1 or idx > len(results):
-            return (f"There are only {len(results)} results on screen — "
-                    f"try 'open result {len(results)}' or lower."), ctx
-        chosen = results[idx - 1]
-    title, el = chosen
+        return False, f"the element is not visible: {exc}"
     try:
         el.click(timeout=5000)
-    except Exception:
+    except Exception as exc:
         try:
-            href = el.get_attribute("href")
-            if href:
-                page.goto(href if href.startswith("http") else "https://www.google.com" + href,
-                          wait_until="domcontentloaded", timeout=30000)
-            else:
-                raise RuntimeError("no href")
-        except Exception as exc:
-            return f"Couldn't open '{title}': {exc}", ctx
+            el.evaluate("el => el.click()")
+        except Exception as exc2:
+            return False, str(exc2 or exc)
     try:
-        page.wait_for_timeout(1200)
+        page.wait_for_timeout(1000)
+    except Exception:
+        pass
+    try:
+        if page.url != before_url:
+            return True, ""
+        if not el.is_visible(timeout=500):
+            return True, ""  # element gone: a dialog/menu/page change happened
+    except Exception:
+        pass
+    try:
+        el.evaluate("el => el.click()")
+        page.wait_for_timeout(1000)
+        if page.url != before_url:
+            return True, ""
+    except Exception:
+        pass
+    return False, "clicked it but the page didn't change"
+
+
+def _open_search_result(page, action, ctx):
+    """Click a result on the current Google / YouTube results page.
+
+    Muse's approach: locate by role / visible text first, wait for
+    it to be visible, scroll it into view, click, then VERIFY the
+    page actually navigated (URL changed) — and retry via the link's
+    href if the click did not navigate. Never report success when
+    nothing happened.
+    """
+    if page is None:
+        return "No browser open yet — search for something first.", ctx
+    before_url = page.url or ""
+    index = action.get("index")
+    text = (action.get("text") or "").strip().lower()
+
+    # Wait for results to actually render (Google/YouTube load them
+    # after domcontentloaded; clicking before that found nothing).
+    for selector in ("a:has(h3)", "ytd-video-renderer"):
+        try:
+            page.locator(selector).first.wait_for(state="visible", timeout=8000)
+            break
+        except Exception:
+            continue
+
+    chosen = None
+    if text:
+        # Role-first: the link whose accessible name matches the text.
+        try:
+            link = page.get_by_role("link", name=re.compile(re.escape(text), re.I)).first
+            if link.count() and link.is_visible(timeout=2000):
+                title = (link.inner_text(timeout=1000) or "").strip()
+                chosen = (title or text, link, link.get_attribute("href") or "")
+        except Exception:
+            chosen = None
+    results = _collect_search_results(page) if chosen is None else []
+    if chosen is None:
+        if not results:
+            return ("No search results on this page — search for something "
+                    "first, then say 'click on the first website'."), ctx
+        if text:
+            for title, el, href in results:
+                if text in title.lower() or text in (href or "").lower():
+                    chosen = (title, el, href)
+                    break
+            if chosen is None:
+                shown = ", ".join(t for t, _e, _h in results[:5] if t)
+                return (f"No result matching '{text}' on screen. "
+                        f"Results here: {shown or 'none'}. "
+                        "Try 'click on the first website'."), ctx
+        else:
+            idx = int(index or 1)
+            if idx < 1 or idx > len(results):
+                return (f"There are only {len(results)} results on screen — "
+                        f"try 'open result {len(results)}' or lower."), ctx
+            chosen = results[idx - 1]
+    title, el, href = chosen
+    clicked, err = _click_and_verify(page, el, before_url)
+    if not clicked:
+        # Fallback: navigate straight to the link's real destination
+        # (handles Google's /url?q= wrapper and intercepted clicks).
+        dest = _resolve_result_href(href, before_url)
+        if dest:
+            try:
+                page.goto(dest, wait_until="domcontentloaded", timeout=30000)
+                page.wait_for_timeout(1000)
+                if page.url != before_url:
+                    clicked = True
+            except Exception as exc:
+                err = str(exc)
+    if not clicked:
+        return (f"I found '{title}' but couldn't open it"
+                + (f": {err}" if err else "")
+                + ". Try clicking it yourself."), ctx
+    try:
+        page.wait_for_timeout(800)
         ctx.last_url = page.url
         if "youtube.com/watch" in page.url or "youtu.be/" in page.url:
             ctx.on_video = True
@@ -572,20 +698,57 @@ def _open_search_result(page, action, ctx):
     return f"Opening '{title}'", ctx
 
 
-def _clickable_locator(page, text):
-    """Find a button/link by its visible text."""
-    text = text.strip()
+def _click_element(page, text):
+    """Find a button/link by visible text, Muse's way.
+
+    Tries, in order: get_by_role button, get_by_role link, a
+    button/link whose text contains it, get_by_text, then a JS
+    fallback that clicks the visible element whose text matches.
+    Returns (locator_or_None, used_js: bool).
+    """
+    text = (text or "").strip()
+    if not text:
+        return None, False
     for locator in (
         page.get_by_role("button", name=text, exact=False),
         page.get_by_role("link", name=text, exact=False),
+        page.locator("button, a, [role='button'], input[type='submit'], "
+                     "input[type='button']", has_text=text),
+        page.get_by_text(text, exact=True),
         page.get_by_text(text, exact=False),
     ):
         try:
             if locator.count() and locator.first.is_visible(timeout=1000):
-                return locator.first
+                return locator.first, False
         except Exception:
             continue
-    return None
+    # JS fallback: the visible element whose text matches, clicked
+    # directly — this catches buttons Playwright's locators miss
+    # (e.g. text inside a nested span).
+    try:
+        hit = page.evaluate(
+            """(needle) => {
+                const want = needle.trim().toLowerCase();
+                const els = document.querySelectorAll(
+                    'button, a, [role="button"], input[type="submit"], input[type="button"]');
+                let best = null;
+                for (const el of els) {
+                    const r = el.getBoundingClientRect();
+                    if (!r.width || !r.height) continue;
+                    if (el.offsetParent === null && el.tagName !== 'BODY') continue;
+                    const t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
+                    if (!t) continue;
+                    if (t === want) { el.click(); return {clicked: true, label: t}; }
+                    if (!best && t.includes(want)) best = el;
+                }
+                if (best) { best.click(); return {clicked: true, label: (best.innerText || '').trim()}; }
+                return {clicked: false};
+            }""", text)
+        if hit and hit.get("clicked"):
+            return None, True
+    except Exception:
+        pass
+    return None, False
 
 
 def _copy_to_clipboard(text):
@@ -816,14 +979,37 @@ def execute(action, context=None):
         page = _current_page()
         if page is None:
             return "Open a website first, then tell me what to click.", ctx
-        el = _clickable_locator(page, action.get("text", ""))
+        text = action.get("text", "")
+        before_url = page.url or ""
+        el, used_js = _click_element(page, text)
+        if used_js:
+            try:
+                page.wait_for_timeout(800)
+            except Exception:
+                pass
+            return (f"Clicked '{text}'"
+                    + (f" — opened {page.url}" if page.url != before_url else "")), ctx
         if el is None:
-            return f"Couldn't find '{action.get('text', '')}' to click on this page.", ctx
-        try:
-            el.click(timeout=5000)
-            return f"Clicked '{action.get('text', '')}'", ctx
-        except Exception as exc:
-            return f"Couldn't click '{action.get('text', '')}': {exc}", ctx
+            return (f"I can't see a button called '{text}' on this page — "
+                    "check the exact words on screen and try again."), ctx
+        clicked, err = _click_and_verify(page, el, before_url)
+        if not clicked:
+            return (f"I found '{text}' but couldn't click it: {err}. "
+                    "Try clicking it yourself."), ctx
+        return (f"Clicked '{text}'"
+                + (f" — opened {page.url}" if page.url != before_url else "")), ctx
+
+    if name == "play_result":
+        # Play the Nth video ALREADY on screen — no new search.
+        # This is the fix for "play first video on yt" searching again.
+        page = _current_page()
+        if page is None:
+            return "No browser open yet — search YouTube first, then say 'play the first video'.", ctx
+        result, ctx2 = _open_search_result(
+            page, {"action": "open_search_result", "index": int(action.get("index", 1))}, ctx)
+        if result.startswith("Opening '"):
+            return result.replace("Opening '", "Playing '", 1), ctx2
+        return result, ctx2
 
     if name == "type_text":
         page = _current_page()

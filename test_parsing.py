@@ -129,6 +129,56 @@ PLAYER_CASES = [
     ("rewind", {"action": "video_back"}),
 ]
 
+# Click / play by ordinal — the two new bugs.
+# (command, last_site, on_search_results, last_query, expected)
+CLICK_PLAY_CASES = [
+    # "click on first website" etc. — was click_text "first website".
+    ("click on first website", "google", "google", "github",
+     {"action": "open_search_result", "index": 1}),
+    ("click the first website", "google", "google", "github",
+     {"action": "open_search_result", "index": 1}),
+    ("open first website", "google", "google", "github",
+     {"action": "open_search_result", "index": 1}),
+    ("click on github", "google", "google", "github",
+     {"action": "open_search_result", "text": "github"}),
+    ("click login", "google", "google", "github",
+     {"action": "click_text", "text": "login"}),
+    ("click the search button", "google", "google", "github",
+     {"action": "click_text", "text": "search button"}),
+    ("click on the first result", "google", "google", "github",
+     {"action": "open_search_result", "index": 1}),
+    ("click first link", "google", "google", "github",
+     {"action": "open_search_result", "index": 1}),
+    ("click on second website", "google", "google", "github",
+     {"action": "open_search_result", "index": 2}),
+    ("click on third result", "google", "google", "github",
+     {"action": "open_search_result", "index": 3}),
+    # Click a video on screen — was click_text "second video" / unknown.
+    ("click on second video", "youtube", "youtube", "arijit singh",
+     {"action": "open_search_result", "index": 2}),
+    ("click second video", "youtube", "youtube", "arijit singh",
+     {"action": "open_search_result", "index": 2}),
+    ("click on first video", "youtube", "youtube", "arijit singh",
+     {"action": "open_search_result", "index": 1}),
+    ("click the third video", "youtube", "youtube", "arijit singh",
+     {"action": "open_search_result", "index": 3}),
+    # Play the video already on screen — NO new search.
+    ("play first video on yt", "youtube", "youtube", "arijit singh",
+     {"action": "play_result", "index": 1}),
+    ("play the first video", "youtube", "youtube", "arijit singh",
+     {"action": "play_result", "index": 1}),
+    ("play second video", "youtube", "youtube", "arijit singh",
+     {"action": "play_result", "index": 2}),
+    ("play the third video", "youtube", "youtube", "arijit singh",
+     {"action": "play_result", "index": 3}),
+    # No results page open: play first video falls back to searching
+    # the last query, it must not crash or go unknown.
+    ("play first video", "youtube", None, "arijit singh",
+     {"action": "play_youtube", "query": "arijit singh"}),
+    ("play first video", None, None, None,
+     {"action": "unknown", "text": "play first video"}),
+]
+
 # Open-a-search-result cases.
 RESULT_CASES = [
     ("open the first result", {"action": "open_search_result", "index": 1}),
@@ -216,6 +266,12 @@ VALIDATE_CASES = [
     ({"action": "open_search_result", "text": "github"},
      {"action": "open_search_result", "text": "github"}),
     ({"action": "open_search_result"},
+     {"action": "unknown", "text": ""}),
+    ({"action": "play_result", "index": 1},
+     {"action": "play_result", "index": 1}),
+    ({"action": "play_result", "index": 3},
+     {"action": "play_result", "index": 3}),
+    ({"action": "play_result", "index": 0},
      {"action": "unknown", "text": ""}),
     ({"action": "new_tab"}, {"action": "new_tab"}),
     ({"action": "new_tab", "url": "youtube.com"},
@@ -313,6 +369,11 @@ def main():
         check(f"player: {command!r}", parse_local(command), expected)
     for command, expected in RESULT_CASES:
         check(f"result: {command!r}", parse_local(command), expected)
+    for command, site, results_page, query, expected in CLICK_PLAY_CASES:
+        ctx = SessionContext(last_site=site, on_search_results=results_page,
+                             last_query=query)
+        check(f"click-play({site}/{results_page}): {command!r}",
+              parse_local(command, ctx), expected)
     for command, expected in TAB_CASES:
         check(f"tab: {command!r}", parse_local(command), expected)
     for command, expected in NEW_CASES:

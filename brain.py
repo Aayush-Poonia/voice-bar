@@ -54,6 +54,7 @@ Allowed actions (use exactly these names):
 - {"action": "video_forward"} / {"action": "video_back"} — skip forward/back 10 seconds
 - {"action": "open_search_result", "index": 1}        — open the Nth result on the current search page
 - {"action": "open_search_result", "text": "github"}   — open the result whose title/link matches this text
+- {"action": "play_result", "index": 1}                — play the Nth video ALREADY on screen (YouTube results page open, no new search)
 - {"action": "type_search", "text": "..."}             — type into the search box on the open page and press Enter
 - {"action": "new_tab"} / {"action": "new_tab", "url": "..."} — open a new tab (optionally with a site)
 - {"action": "close_tab"} / {"action": "close_browser"} — close the current tab / the whole browser
@@ -79,6 +80,15 @@ Examples:
 "like this video" -> {"action": "video_like"}
 "save this video" -> {"action": "video_save"}
 "open the first result" -> {"action": "open_search_result", "index": 1}
+"click on first website" -> {"action": "open_search_result", "index": 1}
+"click on second video" -> {"action": "open_search_result", "index": 2}
+"play first video on yt" (YouTube results already on screen) -> {"action": "play_result", "index": 1}
+"play the second video" (results already on screen) -> {"action": "play_result", "index": 2}
+"click the first website" -> {"action": "open_search_result", "index": 1}
+"open first website" -> {"action": "open_search_result", "index": 1}
+"click on the first result" -> {"action": "open_search_result", "index": 1}
+"click on second website" -> {"action": "open_search_result", "index": 2}
+"click on github" (after a Google search) -> {"action": "open_search_result", "text": "github"}
 "open result 2" -> {"action": "open_search_result", "index": 2}
 "open the github result" -> {"action": "open_search_result", "text": "github"}
 "open it" (after a search) -> {"action": "open_search_result", "index": 1}
@@ -189,6 +199,11 @@ class SessionContext:
             # The runner updates on_video / last_url from the real
             # page URL after opening it; here just clear the results
             # flag — we are no longer on the results list.
+            self.on_search_results = None
+        elif name == "play_result":
+            # Clicking a video already on screen: we are now on a video.
+            self.on_video = True
+            self.last_site = "youtube"
             self.on_search_results = None
         elif name == "new_tab":
             url = str(action.get("url", "")).lower()
@@ -318,6 +333,13 @@ def _validate(action):
         if index >= 1:
             return {"action": "open_search_result", "index": index}
         return {"action": "unknown", "text": ""}
+    if name == "play_result":
+        try:
+            index = int(action.get("index", 0) or 0)
+        except (TypeError, ValueError):
+            index = 0
+        return ({"action": "play_result", "index": index}
+                if index >= 1 else {"action": "unknown", "text": ""})
     if name == "fill_form":
         field = str(action.get("field", "")).strip()
         value = str(action.get("value", "")).strip()
@@ -360,6 +382,8 @@ def parse_local(command, context=None):
     ctx = context or SessionContext()
     on_youtube = ctx.last_site == "youtube"
     on_google = ctx.last_site in ("google", "web")
+    _ORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+            "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10}
 
     if re.search(r"\b(what'?s the time|what time is it|tell me the time|time now)\b", low):
         return {"action": "tell_time"}
@@ -389,6 +413,20 @@ def parse_local(command, context=None):
         return {"action": "read_page"}
     if re.search(r"\bcopy\s+(this|the)?\s*(link|url)\b", low):
         return {"action": "copy_link"}
+
+    # "play first/second/... video (on yt)" — play the video ALREADY on
+    # screen, with NO new search. This is the fix for "play first video
+    # on yt" searching again: if a YouTube results page is open, click
+    # that video; only search first when no results page is open.
+    m = re.search(r"\bplay\s+(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|\d+)(?:st|nd|rd|th)?\s+(?:video|one)\b(?:\s+on\s+(?:yt|youtube))?", low)
+    if m:
+        tok = m.group(1)
+        idx = int(tok) if tok.isdigit() else _ORD[tok]
+        if ctx.on_search_results == "youtube":
+            return {"action": "play_result", "index": idx}
+        if ctx.last_query:
+            return {"action": "play_youtube", "query": ctx.last_query}
+        return {"action": "unknown", "text": text}
 
     # "play the first one" / "play it" — reuse the last search query.
     if re.search(r"\bplay\s+(the\s+)?(first\s+one|first\s+video|it|that)\b", low):
@@ -469,8 +507,25 @@ def parse_local(command, context=None):
         return {"action": "video_resume"}
 
     # --- Open a search result (Google or YouTube results page) ---
+    # ROOT CAUSE (fixed here): "click on first website" used to fall
+    # through to the generic click handler below and become
+    # click_text "first website" — there is no button with that text,
+    # so nothing happened. "open first website" matched nothing at
+    # all and became unknown. Every "click/open <ordinal> website /
+    # site / result / link / page" form must map to open_search_result,
+    # and on a results page "click on <name>" must open the matching
+    # result, not look for a button called <name>.
     _ORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
             "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10}
+    _ORD_WORDS = "|".join(_ORD)
+    # "click on first website" / "open the second site" / "click first link"
+    m = re.search(r"(?:open|click)(?:\s+on)?\s+(?:the\s+)?(" + _ORD_WORDS + r")\s+(?:website|site|result|link|page|video)\b", low)
+    if m:
+        return {"action": "open_search_result", "index": _ORD[m.group(1)]}
+    m = re.search(r"(?:open|click)(?:\s+on)?\s+(?:the\s+)?(?:website|site|result|link|page)\s+(\d+|" + _ORD_WORDS + r")\b", low)
+    if m:
+        tok = m.group(1)
+        return {"action": "open_search_result", "index": int(tok) if tok.isdigit() else _ORD[tok]}
     m = re.search(r"open\s+(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+(?:result|link)\b", low)
     if m:
         return {"action": "open_search_result", "index": _ORD[m.group(1)]}
@@ -478,12 +533,26 @@ def parse_local(command, context=None):
     if m:
         tok = m.group(1)
         return {"action": "open_search_result", "index": int(tok) if tok.isdigit() else _ORD[tok]}
-    m = re.search(r"open\s+(?:the\s+)?(.+?)\s+result\b", low)
-    if m:
-        return {"action": "open_search_result", "text": m.group(1).strip()}
     if low.strip() in ("open it", "open the site", "open the site on screen",
                        "open the first one", "open this", "open that site"):
         return {"action": "open_search_result", "index": 1}
+    m = re.search(r"open\s+(?:the\s+)?(.+?)\s+(?:result|website|site|link)\b", low)
+    if m:
+        target = m.group(1).strip()
+        if target and target != "the":
+            return {"action": "open_search_result", "text": target}
+    # On a results page, "click on <name>" opens the matching result.
+    # Common button words stay as clicks ("click login" must still be
+    # click_text even on a results page).
+    _BUTTON_WORDS = {"login", "log in", "sign in", "sign up", "submit",
+                     "search", "next", "previous", "back", "home", "menu",
+                     "close", "ok", "cancel", "save", "send", "play", "pause"}
+    if ctx.on_search_results:
+        m = re.search(r"click(?:\s+on)?\s+(?:the\s+)?(.+?)(?:\s+after\s+search)?$", low)
+        if m:
+            target = m.group(1).strip()
+            if target and target not in _BUTTON_WORDS and "button" not in target:
+                return {"action": "open_search_result", "text": target}
 
     # Explicit YouTube mentions always win, whatever the context is.
     m = re.search(r"play\s+(.+?)\s+on\s+youtube", low)

@@ -35,7 +35,7 @@ except ImportError:
     pass  # dotenv not installed yet; env vars still work if set directly
 
 from actions import _current_page, execute, tab_status
-from brain import SessionContext, parse_command
+from brain import SessionContext, parse_command, parse_local
 
 # Saying any of these while the loop is running stops the loop.
 STOP_PHRASES = ("stop listening", "stop loop", "stop voice bar", "quit listening")
@@ -434,10 +434,49 @@ class VoiceBar(tk.Tk):
         threading.Thread(target=self._run_text, args=(text,), daemon=True).start()
 
     def _run_text(self, text):
-        """Run one command in a worker thread. Returns the status string."""
+        """Run one command in a worker thread. Returns the status string.
+
+        Main path (v5): the AGENTIC loop (agent.py) — observe the page,
+        ask Groq for the next action, act, re-observe. It handles
+        browser commands with no special case per command.
+        Fallback: the old fixed parse + execute path (brain.py +
+        actions.py) when Groq is unavailable or the agent gives up.
+        UI-owned commands (timer/history) and cheap no-browser ones
+        (time/date/open_app) skip the agent and use the old path.
+        """
         try:
-            action, used_llm = parse_command(text, context=self.context)
-            name = action.get("action")
+            # Routing only: the local parser decides whether this is a
+            # UI-owned / no-browser command. It never drives the browser.
+            routed = parse_local(text, context=self.context)
+            routed_name = routed.get("action")
+            if routed_name in ("set_timer", "show_history", "search_history",
+                               "clear_history", "tell_time", "tell_date",
+                               "open_app"):
+                action, used_llm = routed, False
+                name = routed_name
+            else:
+                # Agent loop first, when a Groq key is available.
+                if os.environ.get("GROQ_API_KEY", "").strip():
+                    try:
+                        from agent import run_command_agent
+                        result, used_llm, steps = run_command_agent(
+                            text, context=self.context)
+                    except Exception:
+                        result, used_llm = None, False
+                    if result is not None:
+                        ok = not result.startswith(("Sorry", "Couldn't", "No ",
+                                                    "I can't", "Tried 8 steps"))
+                        status = (f"🎙 '{text}' → {result}"
+                                  f"{self._status_suffix(True)}  •  Agent "
+                                  f"({len(steps)} step(s))")
+                        self.after(0, lambda: self._add_history(text, result))
+                        self.after(0, lambda: self.set_status(
+                            status, "success" if ok else "error"))
+                        self.after(0, lambda: self.entry.delete(0, tk.END))
+                        return status
+                # Fallback: old fixed parse + execute.
+                action, used_llm = parse_command(text, context=self.context)
+                name = action.get("action")
             # UI-owned actions: timers, history show/search/clear.
             if name == "set_timer":
                 self.after(0, lambda: self._set_timer_ui(action))
