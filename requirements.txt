@@ -10,3 +10,5 @@ SpeechRecognition>=3.10.0
 PyAudio>=0.2.14
 playwright>=1.40.0
 pyautogui>=0.9.54
+# Optional only — local Whisper STT (NOT the default, NOT required):
+# faster-whisper>=1.0.0   # needs a model download; enable with VOICE_BAR_STT=faster-whisper
