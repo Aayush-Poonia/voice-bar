@@ -43,11 +43,38 @@ Allowed actions (use exactly these names):
 - {"action": "scroll", "direction": "down"}           — scroll the open page down or up
 - {"action": "go_back"}                               — go back in the browser
 - {"action": "wait", "seconds": 2}                    — wait a few seconds
+- {"action": "video_pause"} / {"action": "video_resume"} — pause / resume the playing YouTube video
+- {"action": "video_fullscreen"}                      — fullscreen the playing video
+- {"action": "video_skip_ad"}                         — click Skip Ad on a YouTube ad
+- {"action": "video_like"}                            — click Like on the playing video
+- {"action": "video_save"}                            — save the playing video (Watch Later)
+- {"action": "video_next"} / {"action": "video_prev"} — next / previous video
+- {"action": "video_volume_up"} / {"action": "video_volume_down"} — volume up/down
+- {"action": "video_mute"} / {"action": "video_unmute"} — mute / unmute
+- {"action": "video_forward"} / {"action": "video_back"} — skip forward/back 10 seconds
+- {"action": "open_search_result", "index": 1}        — open the Nth result on the current search page
+- {"action": "open_search_result", "text": "github"}   — open the result whose title/link matches this text
+- {"action": "type_search", "text": "..."}             — type into the search box on the open page and press Enter
+- {"action": "new_tab"} / {"action": "new_tab", "url": "..."} — open a new tab (optionally with a site)
+- {"action": "close_tab"} / {"action": "close_browser"} — close the current tab / the whole browser
+- {"action": "switch_tab", "index": 2}                 — switch to tab 2
+- {"action": "next_tab"} / {"action": "prev_tab"}      — next / previous tab
+- {"action": "list_tabs"}                              — list open tabs
+- {"action": "go_forward"} / {"action": "refresh"}     — go forward / reload the current tab
 - {"action": "unknown", "text": "..."}                — anything else / unclear
 
 Examples:
 "open youtube and search lofi music" -> {"action": "open_youtube_search", "query": "lofi music"}
 "play arijit singh songs on youtube" -> {"action": "play_youtube", "query": "arijit singh songs"}
+"pause" -> {"action": "video_pause"}
+"fullscreen" -> {"action": "video_fullscreen"}
+"skip ad" -> {"action": "video_skip_ad"}
+"like this video" -> {"action": "video_like"}
+"save this video" -> {"action": "video_save"}
+"open the first result" -> {"action": "open_search_result", "index": 1}
+"open result 2" -> {"action": "open_search_result", "index": 2}
+"open the github result" -> {"action": "open_search_result", "text": "github"}
+"open it" (after a search) -> {"action": "open_search_result", "index": 1}
 "open github" -> {"action": "open_website", "url": "https://github.com"}
 "search for python tutorials" -> {"action": "search_web", "query": "python tutorials"}
 "open calculator" -> {"action": "open_app", "name": "calculator"}
@@ -80,16 +107,26 @@ class SessionContext:
     last_query: the last search/play query, or None — so "play the
         first one" / "play it" can reuse it.
     last_url: the last opened URL, or None.
+    on_video: True when a YouTube video page is open (a video is
+        playing / paused there) — "pause", "like", "fullscreen"
+        only make sense then.
+    on_search_results: "youtube" | "google" | None — a search results
+        page is open, so "open the first result" has something to open.
     """
 
-    def __init__(self, last_site=None, last_action=None, last_query=None, last_url=None):
+    def __init__(self, last_site=None, last_action=None, last_query=None,
+                 last_url=None, on_video=False, on_search_results=None):
         self.last_site = last_site
         self.last_action = last_action
         self.last_query = last_query
         self.last_url = last_url
+        self.on_video = on_video
+        self.on_search_results = on_search_results
 
     def describe(self):
         """Short human label for the status line, e.g. 'on YouTube'."""
+        if self.on_video:
+            return "playing a video on YouTube"
         if self.last_site == "youtube":
             return "on YouTube"
         if self.last_site in ("google", "web"):
@@ -101,6 +138,8 @@ class SessionContext:
         self.last_action = None
         self.last_query = None
         self.last_url = None
+        self.on_video = False
+        self.on_search_results = None
 
     def update_from_action(self, action):
         """Advance the context from a parsed action. Returns self."""
@@ -111,19 +150,46 @@ class SessionContext:
         if name in ("open_youtube_search", "play_youtube"):
             self.last_site = "youtube"
             self.last_query = action.get("query") or self.last_query
+            self.on_search_results = "youtube" if name == "open_youtube_search" else None
+            self.on_video = name == "play_youtube"
         elif name == "search_web":
             self.last_site = "google"
             self.last_query = action.get("query") or self.last_query
+            self.on_search_results = "google"
+            self.on_video = False
         elif name == "open_website":
             url = str(action.get("url", "")).lower()
             self.last_url = action.get("url")
             if "youtube.com" in url or "youtu.be" in url:
                 self.last_site = "youtube"
+                self.on_video = "watch" in url
+                self.on_search_results = None if "watch" in url else "youtube"
             elif "google.com" in url:
                 self.last_site = "google"
+                self.on_video = False
             # Any other site leaves last_site as-is: the browser is
             # still showing it, but a bare "search X" should not
             # silently become a search there.
+        elif name == "open_search_result":
+            # The runner updates on_video / last_url from the real
+            # page URL after opening it; here just clear the results
+            # flag — we are no longer on the results list.
+            self.on_search_results = None
+        elif name == "new_tab":
+            url = str(action.get("url", "")).lower()
+            if "youtube.com" in url:
+                self.last_site = "youtube"
+                self.on_video = "watch" in url
+            elif "google.com" in url:
+                self.last_site = "google"
+                self.on_video = False
+            self.last_url = action.get("url") or self.last_url
+        elif name == "close_browser":
+            self.reset()
+            return self
+        elif name.startswith("video_"):
+            # Player commands keep the video context as-is.
+            pass
         # open_app / tell_time / tell_date / unknown: context unchanged.
         return self
 
@@ -134,15 +200,25 @@ def _system_prompt(context=None):
     if context is not None:
         site = context.last_site or "nowhere yet"
         query = context.last_query or "none"
+        video = "a video IS open" if context.on_video else "no video is open"
+        results = context.on_search_results or "none"
         prompt += (
             "\nCurrent context: the user is currently on "
-            f"{site} (last search: {query}).\n"
+            f"{site} (last search: {query}); {video}; "
+            f"search results page open: {results}.\n"
             "A bare 'search <something>' or 'play <something>' with no site "
             "named means search/play it ON THE CURRENT SITE — on YouTube if "
             "the context is youtube, on Google if it is google/web. "
             "Only use search_web for a bare search when there is no context "
             "or the context is google/web. 'play the first one' / 'play it' "
             "means play_youtube with the last search query.\n"
+            "Player commands (video_pause, video_fullscreen, video_skip_ad, "
+            "video_like, video_save, video_next, video_prev, video_mute, "
+            "video_volume_up/down, video_forward/back) only make sense when "
+            "a video IS open — if no video is open, reply unknown instead. "
+            "'open the first result' / 'open result N' / 'open the <site> "
+            "result' / 'open it' only make sense when a search results page "
+            "is open — use open_search_result with index or text.\n"
         )
     return prompt
 
@@ -179,6 +255,39 @@ def _validate(action):
         return {"action": "open_app", "name": app} if app in SAFE_APPS else {"action": "unknown", "text": ""}
     if name in ("tell_time", "tell_date", "go_back"):
         return {"action": name}
+    if name in ("go_forward", "refresh", "close_tab", "close_browser",
+                "next_tab", "prev_tab", "list_tabs"):
+        return {"action": name}
+    if name == "new_tab":
+        url = str(action.get("url", "")).strip()
+        if url and not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        return {"action": "new_tab", "url": url} if url else {"action": "new_tab"}
+    if name == "switch_tab":
+        try:
+            index = int(action.get("index", 1))
+        except (TypeError, ValueError):
+            return {"action": "unknown", "text": ""}
+        return {"action": "switch_tab", "index": index} if index >= 1 else {"action": "unknown", "text": ""}
+    if name == "type_search":
+        text = str(action.get("text", "")).strip()
+        return {"action": "type_search", "text": text} if text else {"action": "unknown", "text": ""}
+    if name in ("video_pause", "video_resume", "video_fullscreen",
+                "video_skip_ad", "video_like", "video_save", "video_next",
+                "video_prev", "video_volume_up", "video_volume_down",
+                "video_mute", "video_unmute", "video_forward", "video_back"):
+        return {"action": name}
+    if name == "open_search_result":
+        text = str(action.get("text", "")).strip()
+        try:
+            index = int(action.get("index", 0) or 0)
+        except (TypeError, ValueError):
+            index = 0
+        if text:
+            return {"action": "open_search_result", "text": text}
+        if index >= 1:
+            return {"action": "open_search_result", "index": index}
+        return {"action": "unknown", "text": ""}
     if name == "fill_form":
         field = str(action.get("field", "")).strip()
         value = str(action.get("value", "")).strip()
@@ -232,6 +341,95 @@ def parse_local(command, context=None):
         if ctx.last_query:
             return {"action": "play_youtube", "query": ctx.last_query}
         return {"action": "unknown", "text": text}
+
+    # --- Tabs (full browser) ---
+    m = re.search(r"open\s+(?:the\s+)?(.+?)\s+in\s+(?:a\s+)?new\s+tab\b", low)
+    if m:
+        site = m.group(1).strip()
+        url = site if re.search(r"\.[a-z]{2,}", site) else site + ".com"
+        return {"action": "new_tab", "url": url}
+    if low.strip() in ("new tab", "open a new tab", "open new tab"):
+        return {"action": "new_tab"}
+    if low.strip() in ("close this tab", "close tab", "close current tab",
+                       "close the tab"):
+        return {"action": "close_tab"}
+    if low.strip() in ("close the browser", "close browser", "close all tabs",
+                       "close the whole browser"):
+        return {"action": "close_browser"}
+    if low.strip() in ("list tabs", "show tabs", "what tabs are open",
+                       "list the tabs"):
+        return {"action": "list_tabs"}
+    m = re.search(r"(?:switch|go)\s+to\s+tab\s+(\d+)", low)
+    if m:
+        return {"action": "switch_tab", "index": int(m.group(1))}
+    if low.strip() in ("switch to the next tab", "next tab", "go to next tab"):
+        return {"action": "next_tab"}
+    if low.strip() in ("switch to the previous tab", "previous tab",
+                       "go to previous tab"):
+        return {"action": "prev_tab"}
+    if low.strip() in ("go forward", "go forwards", "forward"):
+        return {"action": "go_forward"}
+    if low.strip() in ("refresh", "reload", "reload the page",
+                       "refresh the page", "reload page"):
+        return {"action": "refresh"}
+
+    # "type X in the search box and search" / "search X in the search box"
+    m = re.search(r"search\s+(.+?)\s+in\s+(?:the\s+)?search\s*box\b", low)
+    if m:
+        return {"action": "type_search", "text": m.group(1).strip()}
+    m = re.search(r"type\s+(.+?)\s+in(?:to)?\s+(?:the\s+)?search\s*box\s+and\s+search\b", low)
+    if m:
+        return {"action": "type_search", "text": m.group(1).strip()}
+
+    # --- YouTube player controls (only meaningful on a video page;
+    # the runner reports clearly if no video is open) ---
+    if re.search(r"\b(full\s*screen|fullscreen)\b", low):
+        return {"action": "video_fullscreen"}
+    if re.search(r"\bskip\s+(the\s+)?ads?\b", low):
+        return {"action": "video_skip_ad"}
+    if re.search(r"\b(like(\s+(this|the)\s+video)?|thumbs\s*up)\b", low):
+        return {"action": "video_like"}
+    if re.search(r"\bsave(\s+(this|the)\s+video)?(\s+to\s+watch\s+later)?\b", low):
+        return {"action": "video_save"}
+    if re.search(r"\b(next\s+video|play\s+next|skip\s+to\s+next)\b", low):
+        return {"action": "video_next"}
+    if re.search(r"\b(previous\s+video|play\s+previous|go\s+to\s+previous)\b", low):
+        return {"action": "video_prev"}
+    if re.search(r"\b(volume\s+up|increase\s+(the\s+)?volume|turn\s+(the\s+)?volume\s+up)\b", low):
+        return {"action": "video_volume_up"}
+    if re.search(r"\b(volume\s+down|decrease\s+(the\s+)?volume|turn\s+(the\s+)?volume\s+down)\b", low):
+        return {"action": "video_volume_down"}
+    if re.search(r"\bunmute\b", low):
+        return {"action": "video_unmute"}
+    if re.search(r"\bmute(\s+(the\s+)?(video|sound|audio))?\b", low):
+        return {"action": "video_mute"}
+    if re.search(r"\b(skip\s+forward|forward\s+10|skip\s+10\s+seconds?\s+forward|fast\s*forward)\b", low):
+        return {"action": "video_forward"}
+    if re.search(r"\b(skip\s+back|rewind|back\s+10|skip\s+10\s+seconds?\s+back)\b", low):
+        return {"action": "video_back"}
+    if re.search(r"\bpause(\s+(the\s+)?video)?\b", low):
+        return {"action": "video_pause"}
+    # "play" / "resume" with no query: resume the open video.
+    if low.strip() in ("play", "play the video", "resume", "resume the video",
+                       "continue", "continue playing"):
+        return {"action": "video_resume"}
+
+    # --- Open a search result (Google or YouTube results page) ---
+    _ORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+            "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10}
+    m = re.search(r"open\s+(?:the\s+)?(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+(?:result|link)\b", low)
+    if m:
+        return {"action": "open_search_result", "index": _ORD[m.group(1)]}
+    m = re.search(r"open\s+(?:the\s+)?(?:result|link)\s+(\d+|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\b", low)
+    if m:
+        tok = m.group(1)
+        return {"action": "open_search_result", "index": int(tok) if tok.isdigit() else _ORD[tok]}
+    m = re.search(r"open\s+(?:the\s+)?(.+?)\s+result\b", low)
+    if m:
+        return {"action": "open_search_result", "text": m.group(1).strip()}
+    if low.strip() in ("open it", "open the site", "open the site on screen",
+                       "open the first one", "open this", "open that site"):
+        return {"action": "open_search_result", "index": 1}
 
     # Explicit YouTube mentions always win, whatever the context is.
     m = re.search(r"play\s+(.+?)\s+on\s+youtube", low)

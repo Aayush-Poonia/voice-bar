@@ -19,8 +19,10 @@ Safety limits for browser control:
 
 A single Chromium browser is kept open and reused across commands so
 each new search is fast instead of launching a fresh browser every
-time. execute() returns (result_text, context) — the context is the
-SessionContext passed in (or a new one), updated from the action.
+time. It is a FULL browser: it tracks multiple tabs (pages), and
+every command acts on the CURRENT tab. execute() returns
+(result_text, context) — the context is the SessionContext passed in
+(or a new one), updated from the action.
 """
 
 import datetime
@@ -34,8 +36,284 @@ import webbrowser
 from brain import SessionContext
 
 _lock = threading.Lock()
-_browser = None
-_page = None
+_browser_mgr = None  # the one Browser (CDP) instance, created lazily
+
+
+def _find_chrome_executable():
+    """Path to the user's real Chrome, if installed, else None."""
+    import shutil
+    for name in ("google-chrome", "google-chrome-stable", "chrome",
+                 "chromium", "chromium-browser"):
+        path = shutil.which(name)
+        if path:
+            return path
+    # Common Windows locations (Voice Bar runs on Windows for Aayush).
+    for path in (
+        os.path.expandvars(r"%ProgramFiles%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe"),
+        os.path.expandvars(r"%LocalAppData%\Google\Chrome\Application\chrome.exe"),
+    ):
+        if path and os.path.exists(path):
+            return path
+    return None
+
+
+class Browser:
+    """Muse's approach: drive the user's REAL Chrome via CDP.
+
+    1. If Chrome is already running with --remote-debugging-port=9222,
+       connect to it (chromium.connect_over_cdp) — its tabs, sign-in
+       and profile are the user's own, so YouTube like/save work.
+    2. If not, launch the user's installed Chrome (or, if there is
+       none, Playwright's bundled Chromium as a last resort) with
+       --remote-debugging-port=9222 and a PERSISTENT user-data-dir
+       (voice-bar/chrome-profile), so sign-in survives restarts, then
+       connect over CDP.
+    3. All commands act on the CURRENT tab of that one browser.
+    """
+
+    CDP_URL = "http://localhost:9222"
+
+    def __init__(self):
+        self._pw = None
+        self._browser = None
+        self._context = None
+        self.pages = []       # Playwright Page objects, in tab order
+        self.current = 0      # index into pages
+        self.mode = "cdp"     # "cdp" (real Chrome) or "bundled" (fallback)
+        self._chrome_proc = None
+        self._connect_or_launch()
+
+    # --- startup ---
+    def _connect_or_launch(self):
+        from playwright.sync_api import sync_playwright
+        self._pw = sync_playwright().start()
+        # 1. Already-running Chrome on 9222?
+        try:
+            self._browser = self._pw.chromium.connect_over_cdp(self.CDP_URL, timeout=5000)
+            self._context = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+            self.mode = "cdp"
+            self._sync_pages()
+            if self.pages:
+                return
+        except Exception:
+            self._browser = None
+        # 2. Launch real Chrome with remote debugging + persistent profile.
+        chrome = _find_chrome_executable()
+        profile = os.path.join(os.path.expanduser("~"), ".voice-bar-chrome-profile")
+        os.makedirs(profile, exist_ok=True)
+        if chrome:
+            self.mode = "cdp"
+            self._chrome_proc = self._launch_chrome(chrome, profile)
+        else:
+            # 3. No real Chrome: bundled Chromium binary, same CDP way.
+            self.mode = "bundled"
+            exe = self._pw.chromium.executable_path
+            self._chrome_proc = self._launch_chrome(exe, profile)
+        self._browser = self._pw.chromium.connect_over_cdp(self.CDP_URL, timeout=15000)
+        self._context = self._browser.contexts[0] if self._browser.contexts else self._browser.new_context()
+        self._sync_pages()
+
+    def _launch_chrome(self, exe, profile):
+        import subprocess, time, urllib.request
+        cmd = [exe, "--remote-debugging-port=9222",
+               f"--user-data-dir={profile}",
+               "--no-first-run", "--no-default-browser-check",
+               "--disable-dev-shm-usage", "--no-sandbox",
+               "--autoplay-policy=no-user-gesture-required",
+               "about:blank"]
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(60):
+            try:
+                with urllib.request.urlopen(self.CDP_URL + "/json/version", timeout=1) as r:
+                    if r.status == 200:
+                        return proc
+            except Exception:
+                pass
+            time.sleep(0.5)
+        raise RuntimeError("Chrome did not start its debugging port (9222)")
+
+    # --- tab tracking ---
+    def _sync_pages(self):
+        """Rebuild the tab list from the live browser context."""
+        try:
+            live = [p for p in self._context.pages if not p.is_closed()]
+        except Exception:
+            live = []
+        self.pages = live
+        if self.current >= len(self.pages):
+            self.current = max(0, len(self.pages) - 1)
+
+    def _prune(self):
+        self._sync_pages()
+
+    def current_page(self):
+        """The current tab, or None if no browser/tab is open."""
+        self._prune()
+        if not self.pages:
+            return None
+        return self.pages[self.current]
+
+    def get_page(self):
+        """Current tab, launching the browser / a tab if needed."""
+        page = self.current_page()
+        if page is not None:
+            return page
+        return self.new_tab()
+
+    def new_tab(self, url=None):
+        self._prune()
+        page = self._context.new_page()
+        self.pages.append(page)
+        self.current = len(self.pages) - 1
+        if url:
+            page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        return page
+
+    def close_tab(self):
+        """Close the current tab. Returns (closed_title, remaining) or None."""
+        page = self.current_page()
+        if page is None:
+            return None
+        title = ""
+        try:
+            title = page.title() or page.url
+        except Exception:
+            pass
+        try:
+            page.close()
+        except Exception:
+            pass
+        self._prune()
+        if not self.pages:
+            return (title, 0)
+        if self.current >= len(self.pages):
+            self.current = len(self.pages) - 1
+        return (title, len(self.pages))
+
+    def close_browser(self):
+        try:
+            if self._browser:
+                self._browser.close()
+        except Exception:
+            pass
+        try:
+            if self._chrome_proc:
+                self._chrome_proc.terminate()
+        except Exception:
+            pass
+        self.pages = []
+        self.current = 0
+        self._browser = None
+        self._context = None
+
+    def switch_tab(self, index):
+        """Switch to tab number `index` (1-based). Returns the page or None."""
+        self._prune()
+        if not self.pages or index < 1 or index > len(self.pages):
+            return None
+        self.current = index - 1
+        page = self.pages[self.current]
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        return page
+
+    def next_tab(self):
+        self._prune()
+        if not self.pages:
+            return None
+        self.current = (self.current + 1) % len(self.pages)
+        page = self.pages[self.current]
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        return page
+
+    def prev_tab(self):
+        self._prune()
+        if not self.pages:
+            return None
+        self.current = (self.current - 1) % len(self.pages)
+        page = self.pages[self.current]
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        return page
+
+    def list_tabs(self):
+        self._prune()
+        out = []
+        for i, p in enumerate(self.pages):
+            try:
+                out.append((i + 1, p.title() or p.url, p.url))
+            except Exception:
+                out.append((i + 1, "(closed)", ""))
+        return out
+
+    def tab_status(self):
+        """'Tab 2 of 3 — YouTube' for the status line, or ''."""
+        tabs = self.list_tabs()
+        if not tabs:
+            return ""
+        n, title, _url = tabs[self.current]
+        short = (title or "New Tab")[:40]
+        return f"Tab {n} of {len(tabs)} — {short}" + (
+            " (real Chrome)" if self.mode == "cdp" else " (bundled Chromium)")
+
+
+def _manager():
+    global _browser_mgr
+    with _lock:
+        if _browser_mgr is None:
+            _browser_mgr = Browser()
+        return _browser_mgr
+
+
+def tab_status():
+    """Status-line tab label, or '' if no browser is open."""
+    if _browser_mgr is None:
+        return ""
+    try:
+        return _browser_mgr.tab_status()
+    except Exception:
+        return ""
+
+
+def _get_page():
+    """Current tab (launching the CDP browser if needed)."""
+    return _manager().get_page()
+
+
+def _current_page():
+    """The current tab, or None if the browser was never opened."""
+    if _browser_mgr is None:
+        return None
+    try:
+        return _browser_mgr.current_page()
+    except Exception:
+        return None
+
+
+def _new_tab(url=None):
+    return _manager().new_tab(url)
+
+
+def _close_browser():
+    global _browser_mgr
+    if _browser_mgr is not None:
+        try:
+            _browser_mgr.close_browser()
+        except Exception:
+            pass
+        _browser_mgr = None
 
 # Safe Windows apps only. Values are the command Windows can launch.
 SAFE_APP_COMMANDS = {
@@ -64,37 +342,9 @@ _KEY_ALIASES = {"esc": "Escape", "return": "Enter", "down": "ArrowDown",
                 "up": "ArrowUp", "left": "ArrowLeft", "right": "ArrowRight"}
 
 
-def _get_page():
-    """Launch (once) and reuse a Playwright Chromium page."""
-    global _browser, _page
-    with _lock:
-        if _page is not None:
-            try:
-                if not _page.is_closed():
-                    return _page
-            except Exception:
-                _page = None
-        from playwright.sync_api import sync_playwright
-
-        pw = sync_playwright().start()
-        _browser = pw.chromium.launch(headless=False)
-        _page = _browser.new_page()
-        return _page
-
-
-def _current_page():
-    """The page already open, or None if the browser was never opened."""
-    if _page is not None:
-        try:
-            if not _page.is_closed():
-                return _page
-        except Exception:
-            pass
-    return None
-
-
 def _open_in_browser(url):
-    """Open a URL in the Playwright browser (falls back to the system browser)."""
+    """Open a URL in the current tab of the CDP browser (falls back
+    to the system browser if the CDP browser cannot start)."""
     try:
         page = _get_page()
         page.goto(url, wait_until="domcontentloaded", timeout=30000)
@@ -108,23 +358,217 @@ def _youtube_search_url(query):
     return "https://www.youtube.com/results?search_query=" + urllib.parse.quote_plus(query)
 
 
-def _field_locator(page, field):
-    """Find an input/textarea by label, placeholder, name or id."""
-    field = field.strip()
-    for locator in (
+def _is_search_field(field):
+    return bool(re.search(r"search", field or "", re.IGNORECASE))
+
+
+def _field_locators(page, field):
+    """All candidate inputs for a field name, best first.
+
+    Search boxes are special: YouTube's #search input / ytd-searchbox,
+    Google's name=q, type=search, aria-label/placeholder 'Search'.
+    Returns a list of visible locators (may be empty).
+    """
+    field = (field or "").strip()
+    candidates = []
+    if _is_search_field(field):
+        candidates += [
+            page.locator("ytd-searchbox input#search"),
+            page.locator("#search input"),
+            page.locator("input[name='q']"),
+            page.locator("input[type='search']"),
+            page.get_by_role("searchbox"),
+            page.get_by_label("Search", exact=False),
+            page.get_by_placeholder("Search", exact=False),
+            page.locator("input[name='search']"),
+            page.locator("input[aria-label*='Search' i]"),
+        ]
+    candidates += [
         page.get_by_label(field, exact=False),
         page.get_by_placeholder(field, exact=False),
         page.locator(f"input[name*='{field}' i], textarea[name*='{field}' i]"),
         page.locator(f"input[id*='{field}' i], textarea[id*='{field}' i]"),
         page.locator(f"input[placeholder*='{field}' i], textarea[placeholder*='{field}' i]"),
         page.locator("input[type='text'], input[type='search'], input:not([type]), textarea").first,
-    ):
+    ]
+    out = []
+    for locator in candidates:
         try:
             if locator.count() and locator.first.is_visible(timeout=1000):
-                return locator.first
+                out.append(locator.first)
         except Exception:
             continue
-    return None
+    return out
+
+
+def _field_locator(page, field):
+    """First visible input for a field name, or None (kept for compat)."""
+    locs = _field_locators(page, field)
+    return locs[0] if locs else None
+
+
+def _read_value(el):
+    try:
+        return el.input_value(timeout=1000)
+    except Exception:
+        try:
+            return el.evaluate("el => el.value || el.textContent || ''")
+        except Exception:
+            return ""
+
+
+def _fill_field(page, field, value):
+    """Fill a field for real: click to focus, clear, type slowly,
+    then READ THE VALUE BACK to verify. Retries other selectors if
+    the first one didn't take the text.
+
+    Returns (ok: bool, detail: str).
+    """
+    last_err = ""
+    for el in _field_locators(page, field):
+        try:
+            if (el.get_attribute("type") or "").lower() == "password":
+                return False, "password field — refused"
+            el.click(timeout=3000)
+            el.fill("", timeout=2000)
+            page.keyboard.press("Control+A")
+            page.keyboard.type(value, delay=15)
+            page.wait_for_timeout(300)
+            got = _read_value(el)
+            if got == value or value in got:
+                return True, got
+            # fill() as a fallback (sets value + fires input events).
+            el.fill(value, timeout=3000)
+            page.wait_for_timeout(300)
+            got = _read_value(el)
+            if got == value or value in got:
+                return True, got
+            last_err = f"typed but box shows {got!r}"
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+    return False, last_err or "no matching field found"
+
+
+def _video_state(page):
+    """State of the <video> on the page, or None if there is no video."""
+    try:
+        st = page.evaluate(
+            "() => { const v = document.querySelector('video');"
+            " if (!v) return null;"
+            " return {paused: v.paused, muted: v.muted, volume: v.volume,"
+            " currentTime: v.currentTime, duration: v.duration,"
+            " fullscreen: !!document.fullscreenElement}; }")
+        return st
+    except Exception:
+        return None
+
+
+def _require_video(page):
+    """(video_state, error_message) — error is None when a video exists."""
+    if page is None:
+        return None, "No browser open yet — open YouTube and play a video first, then try again."
+    try:
+        if "youtube.com/watch" not in page.url and "youtu.be/" not in page.url:
+            st = _video_state(page)
+            if not st:
+                return None, "No video is open right now — play a video first, then say 'pause' / 'fullscreen' / 'like'."
+            return st, None
+    except Exception:
+        pass
+    st = _video_state(page)
+    if not st:
+        return None, "No video is open right now — play a video first, then say 'pause' / 'fullscreen' / 'like'."
+    return st, None
+
+
+def _set_video(page, js):
+    """Run JS on the <video> element; returns the new video state or None."""
+    try:
+        page.evaluate(js)
+    except Exception:
+        pass
+    return _video_state(page)
+
+
+def _open_search_result(page, action, ctx):
+    """Click a result on the current Google / YouTube results page."""
+    if page is None:
+        return "No browser open yet — search for something first.", ctx
+    url = page.url or ""
+    index = action.get("index")
+    text = (action.get("text") or "").strip().lower()
+    # Collect (title, locator) for the results on this page. Try BOTH
+    # selector sets whatever the URL is — the old code only tried the
+    # YouTube selectors when the URL contained youtube.com/results,
+    # so it found nothing anywhere else.
+    results = []
+    try:
+        for selector, title_fn in (
+            ("ytd-video-renderer a#video-title",
+             lambda el: el.inner_text(timeout=1000).strip()),
+            ("a#video-title",
+             lambda el: el.inner_text(timeout=1000).strip()),
+            ("a:has(h3)",
+             lambda el: el.locator("h3").first.inner_text(timeout=1000).strip()),
+        ):
+            loc = page.locator(selector)
+            n = loc.count()
+            if n:
+                for i in range(min(n, 10)):
+                    el = loc.nth(i)
+                    try:
+                        title = title_fn(el)
+                    except Exception:
+                        title = ""
+                    if title:
+                        results.append((title, el))
+                break
+    except Exception as exc:
+        return f"Couldn't read the results on this page: {exc}", ctx
+    if not results:
+        return "No search results on this page — search for something first.", ctx
+    chosen = None
+    if text:
+        for title, el in results:
+            if text in title.lower() or text in (el.get_attribute("href") or "").lower():
+                chosen = (title, el)
+                break
+        if chosen is None:
+            shown = ", ".join(t for t, _ in results[:5] if t)
+            return (f"No result matching '{text}' on screen. "
+                    f"Results here: {shown or 'none'}. Try 'open the first result'."), ctx
+    else:
+        idx = int(index or 1)
+        if idx < 1 or idx > len(results):
+            return (f"There are only {len(results)} results on screen — "
+                    f"try 'open result {len(results)}' or lower."), ctx
+        chosen = results[idx - 1]
+    title, el = chosen
+    try:
+        el.click(timeout=5000)
+    except Exception:
+        try:
+            href = el.get_attribute("href")
+            if href:
+                page.goto(href if href.startswith("http") else "https://www.google.com" + href,
+                          wait_until="domcontentloaded", timeout=30000)
+            else:
+                raise RuntimeError("no href")
+        except Exception as exc:
+            return f"Couldn't open '{title}': {exc}", ctx
+    try:
+        page.wait_for_timeout(1200)
+        ctx.last_url = page.url
+        if "youtube.com/watch" in page.url or "youtu.be/" in page.url:
+            ctx.on_video = True
+            ctx.last_site = "youtube"
+        elif "youtube.com" in page.url:
+            ctx.last_site = "youtube"
+    except Exception:
+        pass
+    ctx.on_search_results = None
+    return f"Opening '{title}'", ctx
 
 
 def _clickable_locator(page, text):
@@ -214,7 +658,79 @@ def execute(action, context=None):
         _open_in_browser(url)
         return f"Searching the web for '{action['query']}'", ctx
 
-    # --- Browser control: only on the Playwright page we opened ---
+    # --- Tabs: the browser is a full browser now (CDP, real Chrome) ---
+    if name == "new_tab":
+        url = action.get("url") or None
+        try:
+            page = _new_tab(url)
+            mgr = _manager()
+            if url:
+                ctx.update_from_action({"action": "open_website", "url": url})
+            return (f"Opened a new tab — {mgr.tab_status()}."
+                    + (f" Opened {url}." if url else "")), ctx
+        except Exception as exc:
+            return f"Couldn't open a new tab: {exc}", ctx
+
+    if name == "close_tab":
+        if _browser_mgr is None:
+            return "No browser open — nothing to close.", ctx
+        try:
+            out = _manager().close_tab()
+        except Exception as exc:
+            return f"Couldn't close the tab: {exc}", ctx
+        if out is None:
+            return "No tab open — nothing to close.", ctx
+        title, remaining = out
+        if remaining == 0:
+            return f"Closed the last tab ('{title}'). No tabs left.", ctx
+        return f"Closed '{title}'. {tab_status()}.", ctx
+
+    if name == "close_browser":
+        if _browser_mgr is None:
+            return "The browser isn't open.", ctx
+        _close_browser()
+        ctx.reset()
+        return "Closed the browser.", ctx
+
+    if name == "switch_tab":
+        page = _manager().switch_tab(int(action.get("index", 1)))
+        if page is None:
+            tabs = _manager().list_tabs()
+            return (f"There is no tab {action.get('index')} — "
+                    f"only {len(tabs)} tab(s) open."), ctx
+        return f"Switched to {tab_status()}.", ctx
+
+    if name == "next_tab":
+        page = _manager().next_tab()
+        if page is None:
+            return "No tabs open — open a website first.", ctx
+        return f"Switched to {tab_status()}.", ctx
+
+    if name == "prev_tab":
+        page = _manager().prev_tab()
+        if page is None:
+            return "No tabs open — open a website first.", ctx
+        return f"Switched to {tab_status()}.", ctx
+
+    if name == "list_tabs":
+        tabs = _manager().list_tabs() if _browser_mgr is not None else []
+        if not tabs:
+            return "No tabs open — open a website first.", ctx
+        lines = [f"{i}. {t}" for i, t, _u in tabs]
+        cur = _manager().current + 1
+        return f"Tabs open ({len(tabs)}), you are on tab {cur}: " + "; ".join(lines), ctx
+
+    if name == "refresh":
+        page = _current_page()
+        if page is None:
+            return "Open a website first.", ctx
+        try:
+            page.reload(wait_until="domcontentloaded", timeout=30000)
+            return "Refreshed the page.", ctx
+        except Exception as exc:
+            return f"Couldn't refresh: {exc}", ctx
+
+    # --- Browser control: only on the current tab ---
     if name == "fill_form":
         field = action.get("field", "")
         value = action.get("value", "")
@@ -224,17 +740,27 @@ def execute(action, context=None):
         page = _current_page()
         if page is None:
             return "Open a website first, then tell me what to fill.", ctx
-        field_el = _field_locator(page, field)
-        if field_el is None:
-            return f"Couldn't find a field called '{field}' on this page.", ctx
+        ok, detail = _fill_field(page, field, value)
+        if ok:
+            return f"Typed '{value}' into '{field}' — I read it back from the box to check.", ctx
+        if detail == "password field — refused":
+            return "I can't fill password fields. Fill those yourself.", ctx
+        return f"Couldn't type into '{field}': {detail}", ctx
+
+    if name == "type_search":
+        page = _current_page()
+        if page is None:
+            return "Open a website first, then tell me what to search.", ctx
+        text = action.get("text", "")
+        ok, detail = _fill_field(page, "search", text)
+        if not ok:
+            return f"Couldn't type into the search box: {detail}", ctx
         try:
-            # Refuse password-type inputs even if the name didn't say so.
-            if (field_el.get_attribute("type") or "").lower() == "password":
-                return "I can't fill password fields. Fill those yourself.", ctx
-            field_el.fill(value, timeout=5000)
-            return f"Filled '{field}' with '{value}'", ctx
-        except Exception as exc:
-            return f"Couldn't fill '{field}': {exc}", ctx
+            page.keyboard.press("Enter")
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+        return f"Searched for '{text}' — typed it in the search box and pressed Enter.", ctx
 
     if name == "click_text":
         page = _current_page()
@@ -253,9 +779,27 @@ def execute(action, context=None):
         page = _current_page()
         if page is None:
             return "Open a website first, then tell me what to type.", ctx
+        text = action.get("text", "")
         try:
-            page.keyboard.type(action.get("text", ""), delay=10)
-            return f"Typed '{action.get('text', '')}'", ctx
+            # If nothing is focused, focus the search box / first text
+            # field first — typing into thin air did nothing before.
+            focused = page.evaluate(
+                "() => { const a = document.activeElement;"
+                " return a ? (a.tagName + ':' + (a.type || '')) : ''; }")
+            if not focused or focused.startswith("BODY"):
+                locs = _field_locators(page, "search")
+                if locs:
+                    locs[0].click(timeout=3000)
+            page.keyboard.type(text, delay=15)
+            page.wait_for_timeout(300)
+            # Verify: if a field is now focused, read it back.
+            got = page.evaluate(
+                "() => { const a = document.activeElement;"
+                " return a && 'value' in a ? a.value : ''; }")
+            if got and text not in got:
+                return (f"Typed '{text}' but the box shows {got!r} — "
+                        "click the box first and try again."), ctx
+            return f"Typed '{text}'", ctx
         except Exception as exc:
             return f"Couldn't type: {exc}", ctx
 
@@ -286,11 +830,36 @@ def execute(action, context=None):
         page = _current_page()
         if page is None:
             return "Open a website first.", ctx
+        before = page.url
         try:
-            page.go_back(wait_until="domcontentloaded", timeout=15000)
+            page.go_back(wait_until="commit", timeout=15000)
             return "Went back", ctx
-        except Exception as exc:
-            return f"Couldn't go back: {exc}", ctx
+        except Exception:
+            # Navigation may have happened even if the load wait timed out.
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
+            if page.url != before:
+                return "Went back", ctx
+            return "Couldn't go back — there's no earlier page in this tab.", ctx
+
+    if name == "go_forward":
+        page = _current_page()
+        if page is None:
+            return "Open a website first.", ctx
+        before = page.url
+        try:
+            page.go_forward(wait_until="commit", timeout=15000)
+            return "Went forward", ctx
+        except Exception:
+            try:
+                page.wait_for_timeout(500)
+            except Exception:
+                pass
+            if page.url != before:
+                return "Went forward", ctx
+            return "Couldn't go forward — there's no later page in this tab.", ctx
 
     if name == "wait":
         page = _current_page()
@@ -304,6 +873,262 @@ def execute(action, context=None):
             return f"Waited {seconds} second(s)", ctx
         except Exception as exc:
             return f"Couldn't wait: {exc}", ctx
+
+    # --- YouTube player controls (video page only) ---
+    if name == "video_pause":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        if st["paused"]:
+            return "The video is already paused.", ctx
+        new = _set_video(page, "() => document.querySelector('video').pause()")
+        if new and new["paused"]:
+            return "Paused the video.", ctx
+        try:
+            page.keyboard.press("k")
+            new = _video_state(page)
+            if new and new["paused"]:
+                return "Paused the video.", ctx
+        except Exception:
+            pass
+        return "Tried to pause, but the video doesn't look paused — click the video once and try again.", ctx
+
+    if name == "video_resume":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        if not st["paused"]:
+            return "The video is already playing.", ctx
+        new = _set_video(page, "() => document.querySelector('video').play()")
+        if new and not new["paused"]:
+            return "Playing the video.", ctx
+        try:
+            page.keyboard.press("k")
+            new = _video_state(page)
+            if new and not new["paused"]:
+                return "Playing the video.", ctx
+        except Exception:
+            pass
+        return "Tried to play, but the video doesn't look playing — click the video once and try again.", ctx
+
+    if name == "video_fullscreen":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        if st.get("fullscreen"):
+            try:
+                page.evaluate("() => document.exitFullscreen()")
+            except Exception:
+                page.keyboard.press("f")
+            return "Exited fullscreen.", ctx
+        try:
+            page.keyboard.press("f")
+            page.wait_for_timeout(600)
+        except Exception:
+            pass
+        st = _video_state(page)
+        if st and st.get("fullscreen"):
+            return "Fullscreen on.", ctx
+        try:
+            page.evaluate("() => { const v = document.querySelector('video');"
+                          " if (v && v.requestFullscreen) v.requestFullscreen(); }")
+            page.wait_for_timeout(600)
+        except Exception as exc:
+            return f"Couldn't go fullscreen: {exc}", ctx
+        st = _video_state(page)
+        if st and st.get("fullscreen"):
+            return "Fullscreen on.", ctx
+        return ("Tried fullscreen, but the browser didn't go fullscreen — "
+                "click the video once, then say 'fullscreen' again."), ctx
+
+    if name == "video_skip_ad":
+        page = _current_page()
+        if page is None:
+            return "No browser open yet — play a video first.", ctx
+        # Retry for a few seconds: the Skip button only appears part-way
+        # through a skippable ad.
+        for _ in range(6):
+            for selector in (".ytp-ad-skip-button", ".ytp-skip-ad-button",
+                             ".ytp-ad-skip-button-container button"):
+                try:
+                    btn = page.locator(selector).first
+                    if btn.count() and btn.is_visible(timeout=500):
+                        btn.click(timeout=3000)
+                        return "Skipped the ad.", ctx
+                except Exception:
+                    continue
+            try:
+                btn = page.get_by_role("button", name=re.compile(r"skip ad", re.I)).first
+                if btn.count() and btn.is_visible(timeout=500):
+                    btn.click(timeout=3000)
+                    return "Skipped the ad.", ctx
+            except Exception:
+                pass
+            try:
+                page.wait_for_timeout(1000)
+            except Exception:
+                pass
+        st = _video_state(page)
+        if st is None:
+            return "No video is open right now — play a video first.", ctx
+        return ("No skippable ad right now — either there's no ad playing, "
+                "or it's an unskippable ad. Try again in a few seconds.")
+
+    if name == "video_like":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        clicked = False
+        for locator in (
+            page.get_by_role("button", name=re.compile(r"^like this video", re.I)),
+            page.locator("#like-button button"),
+            page.locator("ytd-toggle-button-renderer button[aria-label*='Like' i]"),
+        ):
+            try:
+                if locator.count() and locator.first.is_visible(timeout=1500):
+                    locator.first.click(timeout=5000)
+                    clicked = True
+                    break
+            except Exception:
+                continue
+        if not clicked:
+            return ("Couldn't find the Like button — you may need to be "
+                    "signed in to YouTube in this browser (the bar's browser "
+                    "is a fresh Chromium, not your signed-in Chrome)."), ctx
+        return "Liked the video.", ctx
+
+    if name == "video_save":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        # Direct Save button first (segmented like/dislike row on some layouts).
+        for locator in (
+            page.get_by_role("button", name=re.compile(r"^save$", re.I)),
+            page.locator("button[aria-label='Save']"),
+        ):
+            try:
+                if locator.count() and locator.first.is_visible(timeout=1500):
+                    locator.first.click(timeout=5000)
+                    return "Saved the video.", ctx
+            except Exception:
+                continue
+        # Otherwise: the three-dot "..." menu, then "Save to Watch Later".
+        opened_menu = False
+        for locator in (
+            page.get_by_role("button", name=re.compile(r"more actions", re.I)),
+            page.locator("button[aria-label='More actions']"),
+            page.locator("#button-shape button[aria-label*='More' i]"),
+        ):
+            try:
+                if locator.count() and locator.first.is_visible(timeout=1500):
+                    locator.first.click(timeout=5000)
+                    opened_menu = True
+                    break
+            except Exception:
+                continue
+        if opened_menu:
+            try:
+                page.wait_for_timeout(800)
+                for text in ("Save to Watch Later", "Save to playlist", "Save"):
+                    try:
+                        item = page.get_by_text(text, exact=False).first
+                        if item.count() and item.is_visible(timeout=1500):
+                            item.click(timeout=5000)
+                            return "Saved the video to Watch Later.", ctx
+                    except Exception:
+                        continue
+                page.keyboard.press("Escape")
+            except Exception:
+                pass
+            return ("Opened the menu but couldn't find 'Save to Watch Later' — "
+                    "you may need to be signed in to YouTube in this browser."), ctx
+        return ("Couldn't find the Save button or the '...' menu — you may "
+                "need to be signed in to YouTube in this browser."), ctx
+
+    if name in ("video_next", "video_prev"):
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        before = page.url
+        try:
+            page.keyboard.press("Shift+N" if name == "video_next" else "Shift+P")
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+        if page.url != before:
+            return ("Playing the next video." if name == "video_next"
+                    else "Playing the previous video."), ctx
+        # Fallback: the player's next button.
+        try:
+            btn = page.locator(".ytp-next-button").first
+            if btn.count() and btn.is_visible(timeout=2000):
+                btn.click(timeout=5000)
+                return "Playing the next video.", ctx
+        except Exception:
+            pass
+        return ("Tried to go to the "
+                + ("next" if name == "video_next" else "previous")
+                + " video, but the page didn't change — the video may be "
+                  "the only one in its list."), ctx
+
+    if name in ("video_volume_up", "video_volume_down"):
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        delta = 0.1 if name == "video_volume_up" else -0.1
+        new = _set_video(page, "() => { const v = document.querySelector('video');"
+                         f" v.volume = Math.min(1, Math.max(0, v.volume + {delta}));"
+                         " v.muted = false; }")
+        if new is None:
+            return "Couldn't change the volume.", ctx
+        pct = round(new["volume"] * 100)
+        return f"Volume {'up' if delta > 0 else 'down'} — now {pct}%.", ctx
+
+    if name == "video_mute":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        if st["muted"]:
+            return "The video is already muted.", ctx
+        _set_video(page, "() => { document.querySelector('video').muted = true; }")
+        return "Muted.", ctx
+
+    if name == "video_unmute":
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        if not st["muted"]:
+            return "The video isn't muted.", ctx
+        _set_video(page, "() => { document.querySelector('video').muted = false; }")
+        return "Unmuted.", ctx
+
+    if name in ("video_forward", "video_back"):
+        page = _current_page()
+        st, err = _require_video(page)
+        if err:
+            return err, ctx
+        before = st["currentTime"]
+        new = _set_video(page, "() => { const v = document.querySelector('video');"
+                         f" v.currentTime = Math.max(0, v.currentTime {'+' if name == 'video_forward' else '-'} 10); }}")
+        if new is None:
+            return "Couldn't skip — no video is playing.", ctx
+        when = int(new["currentTime"] // 60)
+        secs = int(new["currentTime"] % 60)
+        return (f"Skipped {'forward' if name == 'video_forward' else 'back'} "
+                f"10 seconds — now at {when}:{secs:02d}."), ctx
+
+    if name == "open_search_result":
+        page = _current_page()
+        return _open_search_result(page, action, ctx)
 
     if name == "open_app":
         app = action["name"]

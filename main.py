@@ -35,7 +35,7 @@ try:
 except ImportError:
     pass  # dotenv not installed yet; env vars still work if set directly
 
-from actions import execute
+from actions import execute, tab_status
 from brain import SessionContext, parse_command
 
 # Saying any of these while the loop is running stops the loop.
@@ -119,6 +119,9 @@ class VoiceBar(tk.Tk):
         where = self.context.describe()
         if where:
             parts.append(where)
+        tab = tab_status()
+        if tab:
+            parts.append(tab)
         parts.append("Groq" if used_llm else "local parser")
         if self.loop_running:
             parts.append("Loop on")

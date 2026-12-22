@@ -14,12 +14,41 @@ You type / speak  ──►  Loop: listen → transcribe → run → listen agai
 SpeechRecognition (Google free STT, no key) — voice only
       ↓
 Groq free API (llama-3.3-70b-versatile) parses the command into an action,
-using the session context (which site you're on, last search)
+using the session context (which site you're on, last search, video open?)
       ↓  (falls back to a built-in local parser if there is no key / API fails)
-Playwright (Chromium) opens YouTube / websites, fills forms and clicks
-things for real — like Muse's own browser
+Your REAL Chrome via CDP (remote debugging port 9222) — the browser
+you already use, signed in as you — with real tabs. Playwright
+connects to it, so like/save work with your YouTube sign-in.
 PyAutoGUI / Windows startfile opens safe desktop apps
 ```
+
+### The browser — Muse's approach (CDP, real Chrome)
+
+Voice Bar does **not** launch a fresh anonymous Chromium. Like Muse's
+own browser, it drives your **real Chrome** through CDP:
+
+1. If Chrome is already running with `--remote-debugging-port=9222`,
+   Voice Bar connects to it (`chromium.connect_over_cdp`) — your tabs,
+   your sign-in, your profile.
+2. If not, it launches your installed Chrome itself with
+   `--remote-debugging-port=9222` and a persistent profile folder
+   (`~/.voice-bar-chrome-profile`), so YouTube/Google stay signed in
+   across restarts, then connects over CDP.
+3. Only if no real Chrome is found does it fall back to Playwright's
+   bundled Chromium (the status line says which one: "real Chrome" or
+   "bundled Chromium") — and like/save will then ask you to sign in,
+   because that browser is anonymous.
+
+**Why this matters:** like and save on YouTube need a signed-in
+account. In the old anonymous Chromium they could never work. In your
+real Chrome they work, because you're already signed in there.
+
+You can also start Chrome yourself first, if you prefer:
+```bat
+"C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222
+```
+then run Voice Bar — it will connect to that Chrome instead of
+launching its own.
 
 ## Setup (Windows)
 
@@ -114,6 +143,103 @@ click submit
 | open calculator / notepad / chrome / edge / spotify / whatsapp | Opens that app |
 | what time is it / what is the date today | Answers in the status line |
 | fill *name* with *Aayush* / click *login* / press *enter* | Browser control (see above) |
+| pause / play / fullscreen / skip ad / like / save | YouTube player controls (see below) |
+| new tab / close tab / switch to tab 2 / list tabs | Tab management (see below) |
+| type *hello* in the search box / search *X* in the search box | Types into the search box and checks it (see below) |
+
+## YouTube player controls
+
+On the video page (in your real Chrome):
+
+| Say / type | Does |
+|---|---|
+| pause / pause the video | Pauses (verified — it checks the video is actually paused) |
+| play / resume | Resumes the video |
+| fullscreen / full screen | Fullscreen on, again to exit |
+| skip ad / skip ads | Clicks Skip Ad, retries for a few seconds; if there's no skippable ad it says so |
+| like / like this video | Clicks Like (needs your YouTube sign-in — works in real Chrome) |
+| save / save this video | Saves to Watch Later via the "..." menu (needs sign-in) |
+| next video / previous video | Next / previous video (Shift+N / Shift+P) |
+| volume up / volume down | Volume ±10% |
+| mute / unmute | Mutes / unmutes |
+| skip forward / rewind | Skips ±10 seconds, reports the new time |
+
+If no video is open, these say so clearly instead of silently doing
+nothing — e.g. "No video is open right now — play a video first."
+
+Example flow:
+```
+open youtube
+search arijit singh
+play the first one
+pause
+fullscreen
+skip ad
+like this video
+save this video
+```
+
+## Tabs — a full browser
+
+| Say / type | Does |
+|---|---|
+| new tab / open a new tab | Opens a new tab |
+| open *github.com* in a new tab | New tab with that site |
+| close this tab / close tab | Closes the current tab, switches to another |
+| close the browser / close all tabs | Closes the whole browser |
+| switch to tab 2 / go to tab 3 | Switches to that tab |
+| next tab / previous tab | Cycles tabs |
+| list tabs | Lists open tabs in the status line |
+| go back / go forward / refresh | Navigation on the current tab |
+
+The status line always shows the active tab, e.g.
+`Tab 2 of 3 — YouTube • real Chrome`. Every command — search, play,
+fill, click, player controls — acts on the **current** tab.
+
+## Typing in search boxes
+
+"Type X in the search box" was broken before — the text never landed
+in the box. It now:
+
+- Finds the search box by YouTube's `#search` input / `ytd-searchbox`,
+  Google's `name=q`, `type=search`, `aria-label="Search"`, or
+  placeholder — in that order, trying the next one if the first fails.
+- Clicks the box first to focus it, clears it, types slowly, then
+  **reads the value back** to verify the text is really there. If it
+  isn't, it retries another selector and says so honestly if it fails.
+- "search X in the search box" types it and presses Enter, so the
+  search actually runs.
+
+| Say / type | Does |
+|---|---|
+| type *arijit singh* in the search box | Types it, verified by reading it back |
+| search *lofi* in the search box | Types it and presses Enter |
+| type *hello* | Types into the focused field (focuses the search box first if nothing is focused) |
+
+## Testing on this machine
+
+On the Linux VM used to build this, the parser tests pass (`python test_parsing.py`, 140/140 — plain commands, context cases, player controls, search-result opening, tab commands, browser-control commands, context updates, and validator cases).
+
+The browser was also tested end-to-end with Playwright under Xvfb
+against local pages that mimic YouTube/Google (search box, results
+list, video page with a real 60s video, skip-ad button, Like/Save
+buttons, Google results): **35/35 checks passed** — CDP connect,
+typing in both search boxes (verified by reading the value back),
+type-and-submit, open first/github result, pause/resume, skip
+forward/back, volume, mute/unmute, skip ad, fullscreen on/off, like,
+save, next video, 3 tabs open/switch/close, go back/forward/refresh,
+close browser. One skip-forward check was flaky once (a seek racing
+the video buffering) and passed on re-run.
+
+**Honest limits of that test:** this VM has no system Chrome (only
+Playwright's Chromium, used as the CDP binary — mode reported as
+"bundled Chromium") and its egress proxy rejects Chromium's network
+tunnels, so the **real** youtube.com / google.com pages could not be
+loaded from here — the tests used local look-alike pages. On your
+Windows laptop with real Chrome, the same code connects to your
+signed-in Chrome, so like/save and the real YouTube/Google pages are
+the parts to try there. The Tkinter UI and microphone loop also still
+need a Windows desktop to test.
 
 ## Speech recognition — Google STT by default, Whisper optional
 
@@ -136,11 +262,7 @@ It downloads the tiny Whisper model on first use and runs on CPU. If faster-whis
 | `main.py` | The Tkinter top bar UI (always on top, text + mic + Loop mode) |
 | `brain.py` | Groq LLM parser + local fallback parser + SessionContext |
 | `voice.py` | Microphone listening (ContinuousListener for the loop, one-shot `listen()`) |
-| `actions.py` | Playwright browser automation + form filling/clicking + safe app opening |
+| `actions.py` | CDP browser (real Chrome) + tabs + player controls + form filling/clicking + safe app opening |
 | `requirements.txt` | Python dependencies (faster-whisper listed as optional only) |
 | `.env.example` | Template for your Groq key (copy to `.env`) |
-| `test_parsing.py` | Tests for the command parser, context, and browser commands (no key needed) |
-
-## Testing on this machine
-
-On the Linux VM used to build this, the parser tests pass (`python test_parsing.py`, 54/54 — plain commands, context cases, browser-control commands, context updates, and validator cases). The Tkinter UI, microphone loop and Playwright browser automation can't be tested here — they need a Windows desktop. Playwright browser automation was not run here either; it needs `playwright install chromium` on Windows first.
+| `test_parsing.py` | Tests for the command parser, context, player controls, tabs, and browser commands (no key needed) |

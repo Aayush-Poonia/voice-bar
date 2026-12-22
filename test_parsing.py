@@ -69,6 +69,78 @@ CONTEXT_CASES = [
      {"action": "search_web", "query": "best laptop"}),
 ]
 
+# Tab / browser-navigation cases.
+TAB_CASES = [
+    ("new tab", {"action": "new_tab"}),
+    ("open a new tab", {"action": "new_tab"}),
+    ("open youtube in a new tab", {"action": "new_tab", "url": "youtube.com"}),
+    ("open github.com in a new tab", {"action": "new_tab", "url": "github.com"}),
+    ("close this tab", {"action": "close_tab"}),
+    ("close tab", {"action": "close_tab"}),
+    ("close the browser", {"action": "close_browser"}),
+    ("close all tabs", {"action": "close_browser"}),
+    ("switch to tab 2", {"action": "switch_tab", "index": 2}),
+    ("go to tab 3", {"action": "switch_tab", "index": 3}),
+    ("next tab", {"action": "next_tab"}),
+    ("previous tab", {"action": "prev_tab"}),
+    ("list tabs", {"action": "list_tabs"}),
+    ("show tabs", {"action": "list_tabs"}),
+    ("go forward", {"action": "go_forward"}),
+    ("refresh", {"action": "refresh"}),
+    ("reload the page", {"action": "refresh"}),
+    ("search arijit singh in the search box",
+     {"action": "type_search", "text": "arijit singh"}),
+    ("type lofi in the search box and search",
+     {"action": "type_search", "text": "lofi"}),
+]
+
+# YouTube player-control cases (no context needed — the runner
+# reports clearly if no video is open).
+PLAYER_CASES = [
+    ("pause", {"action": "video_pause"}),
+    ("pause the video", {"action": "video_pause"}),
+    ("play", {"action": "video_resume"}),
+    ("resume", {"action": "video_resume"}),
+    ("resume the video", {"action": "video_resume"}),
+    ("fullscreen", {"action": "video_fullscreen"}),
+    ("full screen", {"action": "video_fullscreen"}),
+    ("make it fullscreen", {"action": "video_fullscreen"}),
+    ("skip ad", {"action": "video_skip_ad"}),
+    ("skip ads", {"action": "video_skip_ad"}),
+    ("skip the ad", {"action": "video_skip_ad"}),
+    ("like", {"action": "video_like"}),
+    ("like this video", {"action": "video_like"}),
+    ("like the video", {"action": "video_like"}),
+    ("save", {"action": "video_save"}),
+    ("save this video", {"action": "video_save"}),
+    ("save to watch later", {"action": "video_save"}),
+    ("next video", {"action": "video_next"}),
+    ("play next", {"action": "video_next"}),
+    ("previous video", {"action": "video_prev"}),
+    ("volume up", {"action": "video_volume_up"}),
+    ("increase volume", {"action": "video_volume_up"}),
+    ("volume down", {"action": "video_volume_down"}),
+    ("mute", {"action": "video_mute"}),
+    ("mute the video", {"action": "video_mute"}),
+    ("unmute", {"action": "video_unmute"}),
+    ("skip forward", {"action": "video_forward"}),
+    ("forward 10 seconds", {"action": "video_forward"}),
+    ("skip back", {"action": "video_back"}),
+    ("rewind", {"action": "video_back"}),
+]
+
+# Open-a-search-result cases.
+RESULT_CASES = [
+    ("open the first result", {"action": "open_search_result", "index": 1}),
+    ("open result 2", {"action": "open_search_result", "index": 2}),
+    ("open the second result", {"action": "open_search_result", "index": 2}),
+    ("open the github result", {"action": "open_search_result", "text": "github"}),
+    ("open the youtube result", {"action": "open_search_result", "text": "youtube"}),
+    ("open it", {"action": "open_search_result", "index": 1}),
+    ("open the site on screen", {"action": "open_search_result", "index": 1}),
+    ("open the site", {"action": "open_search_result", "index": 1}),
+]
+
 # Browser-control cases (no context needed).
 BROWSER_CASES = [
     ("fill name with Aayush",
@@ -129,6 +201,49 @@ VALIDATE_CASES = [
     ({"action": "go_back"}, {"action": "go_back"}),
     ({"action": "wait", "seconds": 5}, {"action": "wait", "seconds": 5}),
     ({"action": "wait", "seconds": 99}, {"action": "wait", "seconds": 10}),
+    ({"action": "video_pause"}, {"action": "video_pause"}),
+    ({"action": "video_fullscreen"}, {"action": "video_fullscreen"}),
+    ({"action": "video_skip_ad"}, {"action": "video_skip_ad"}),
+    ({"action": "video_like"}, {"action": "video_like"}),
+    ({"action": "video_save"}, {"action": "video_save"}),
+    ({"action": "video_next"}, {"action": "video_next"}),
+    ({"action": "video_mute"}, {"action": "video_mute"}),
+    ({"action": "video_forward"}, {"action": "video_forward"}),
+    ({"action": "open_search_result", "index": 1},
+     {"action": "open_search_result", "index": 1}),
+    ({"action": "open_search_result", "index": 0},
+     {"action": "unknown", "text": ""}),
+    ({"action": "open_search_result", "text": "github"},
+     {"action": "open_search_result", "text": "github"}),
+    ({"action": "open_search_result"},
+     {"action": "unknown", "text": ""}),
+    ({"action": "new_tab"}, {"action": "new_tab"}),
+    ({"action": "new_tab", "url": "youtube.com"},
+     {"action": "new_tab", "url": "https://youtube.com"}),
+    ({"action": "switch_tab", "index": 2},
+     {"action": "switch_tab", "index": 2}),
+    ({"action": "switch_tab", "index": 0},
+     {"action": "unknown", "text": ""}),
+    ({"action": "close_tab"}, {"action": "close_tab"}),
+    ({"action": "close_browser"}, {"action": "close_browser"}),
+    ({"action": "list_tabs"}, {"action": "list_tabs"}),
+    ({"action": "go_forward"}, {"action": "go_forward"}),
+    ({"action": "refresh"}, {"action": "refresh"}),
+    ({"action": "type_search", "text": "lofi"},
+     {"action": "type_search", "text": "lofi"}),
+    ({"action": "type_search", "text": ""},
+     {"action": "unknown", "text": ""}),
+]
+
+# Context update for the new actions: a video stays a video, a search
+# result opens the result page (results list is gone).
+CONTEXT_NEW_CASES = [
+    ({"action": "play_youtube", "query": "lofi"}, True, None),
+    ({"action": "video_pause"}, True, "youtube"),   # video stays open
+    ({"action": "video_like"}, True, "youtube"),
+    ({"action": "open_youtube_search", "query": "lofi"}, False, "youtube"),
+    ({"action": "search_web", "query": "x"}, False, "google"),
+    ({"action": "open_search_result", "index": 1}, True, None),
 ]
 
 
@@ -150,10 +265,22 @@ def main():
         check(f"context({site}): {command!r}", parse_local(command, ctx), expected)
     for command, expected in BROWSER_CASES:
         check(f"browser: {command!r}", parse_local(command), expected)
+    for command, expected in PLAYER_CASES:
+        check(f"player: {command!r}", parse_local(command), expected)
+    for command, expected in RESULT_CASES:
+        check(f"result: {command!r}", parse_local(command), expected)
+    for command, expected in TAB_CASES:
+        check(f"tab: {command!r}", parse_local(command), expected)
     for action, expected_site in CONTEXT_UPDATE_CASES:
         ctx = SessionContext()
         ctx.update_from_action(action)
         check(f"ctx-update: {action}", ctx.last_site, expected_site)
+    for action, expected_video, expected_results in CONTEXT_NEW_CASES:
+        ctx = SessionContext(last_site="youtube", on_video=True,
+                             on_search_results="youtube")
+        ctx.update_from_action(action)
+        check(f"ctx-new: {action}", (ctx.on_video, ctx.on_search_results),
+              (expected_video, expected_results))
     for raw, expected in VALIDATE_CASES:
         check(f"validate: {raw}", _validate(raw), expected)
 
